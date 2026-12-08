@@ -1,12 +1,13 @@
 {
   "manifest_version": 3,
   "name": "ServiceNow Simplifier Dashboard",
-  "version": "1.1.1",
+  "version": "1.2.5",
   "description": "Auto-refreshing ticket queue, simplified UI and personal tools for ServiceNow",
   "content_scripts": [
     {
       "matches": [
-        "https://wluk.service-now.com/*"
+        "https://wluk.service-now.com/*",
+        "https://atosglobal.service-now.com/*"
       ],
       "js": [
         "content.js"
@@ -15,7 +16,8 @@
     },
     {
       "matches": [
-        "https://wluk.service-now.com/*"
+        "https://wluk.service-now.com/*",
+        "https://atosglobal.service-now.com/*"
       ],
       "js": [
         "content.js"

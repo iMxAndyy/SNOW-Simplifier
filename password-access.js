@@ -21,7 +21,7 @@
     }
     const res = await chrome.runtime.sendMessage({ type: 'pw-enabled' }).catch(() => null);
     if (res && res.ok) {
-      show('✓ Reset page detection is on. You can close this tab.', 'ok');
+      show('✓ Reminders will now show on every website. You can close this tab.', 'ok');
       btn.textContent = 'Done';
     } else {
       show('Access was allowed, but detection couldn\'t be switched on. Reload the extension and try again.', 'bad');

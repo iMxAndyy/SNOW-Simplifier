@@ -1253,7 +1253,7 @@
 
 .sn-hub-tools-grid {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(4, minmax(0, 1fr)); /* long tile text can't widen a column */
   gap: 18px;
 }
 
@@ -1784,6 +1784,11 @@
   gap: 6px;
   min-width: 0;
 }
+
+.sn-hub-tool-card { min-width: 0; }
+/* The Password Expiry tile never grows: its preview takes only the space its row already has */
+#sn-go-passwords .sn-tile-preview { flex: 1 1 0; min-height: 88px; contain: size; overflow: hidden; gap: 4px; }
+#sn-go-passwords .sn-pw-tile-warn { padding: 2px 6px; }
 
 .sn-tile-label {
   font-size: 10.5px;
@@ -2566,6 +2571,8 @@
 .sn-pw-card-soon { border-left-color: #f59e0b; }
 .sn-pw-card-unknown { border-left-color: #3b82f6; }
 .sn-pw-card-ok { border-left-color: #22c55e; }
+.sn-pw-card-urgent { border-left-color: #ef4444; }
+.sn-pw-card-normal { border-left-color: #f87171; }
 
 .sn-pw-soon { background: rgba(245, 158, 11, 0.18); color: #fde68a; border-color: rgba(245, 158, 11, 0.5); }
 
@@ -2606,3 +2613,69 @@
 
 .sn-pw-done-btn { color: #86efac !important; border-color: rgba(34, 197, 94, 0.45) !important; }
 .sn-pw-form-note { font-size: 12px; color: #94a3b8; margin: 4px 0 8px; }
+.sn-pw-preset-row { display: grid; grid-template-columns: minmax(220px, 320px) 1fr; gap: 14px; align-items: end; margin-bottom: 12px; padding-bottom: 12px; border-bottom: 1px dashed #334155; }
+.sn-pw-preset-row.sn-hidden { display: none; }
+.sn-pw-preset-hint { font-size: 12px; color: #94a3b8; line-height: 1.45; padding-bottom: 6px; }
+.sn-pw-window { background: #1e293b; color: #cbd5e1; border: 1px solid #334155; }
+.sn-pw-window-before { color: #fcd34d; border-color: #78350f; }
+.sn-pw-window-after { color: #93c5fd; border-color: #1e3a8a; }
+.sn-pw-window-any { color: #86efac; border-color: #14532d; }
+.sn-pw-advice { margin: 8px 0 2px; padding: 6px 10px; border-radius: 6px; font-size: 12.5px; border-left: 3px solid #475569; background: rgba(51, 65, 85, 0.35); color: #cbd5e1; }
+.sn-pw-advice-act { border-left-color: #f59e0b; background: rgba(245, 158, 11, 0.10); color: #fde68a; }
+.sn-pw-advice-bad { border-left-color: #ef4444; background: rgba(239, 68, 68, 0.10); color: #fecaca; }
+.sn-pw-advice-info { border-left-color: #3b82f6; background: rgba(59, 130, 246, 0.10); color: #bfdbfe; }
+.sn-pw-steps-body { white-space: pre-wrap; }
+
+/* ===== Atos instance ===== */
+.sn-instance-badge {
+  display: inline-block;
+  vertical-align: middle;
+  margin-left: 6px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  background: #7c3aed;
+  color: #f5f3ff;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+
+/* ===== Password Expiry: hub tile warnings ===== */
+.sn-hub-tool-card.sn-pw-tile-urgent { border: 2px solid #ef4444; box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.18); }
+.sn-hub-tool-card.sn-pw-tile-urgent:hover { border-color: #f87171; }
+.sn-pw-tile-warn { all: unset; box-sizing: border-box; display: flex; justify-content: space-between; align-items: baseline; gap: 8px; width: 100%; padding: 4px 6px; margin: 1px -6px; border-radius: 6px; cursor: pointer; font-size: 12.5px; color: #f87171; }
+.sn-pw-tile-warn:hover, .sn-pw-tile-warn:focus-visible { background: rgba(239, 68, 68, 0.12); }
+.sn-pw-tile-warn-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sn-pw-tile-warn-when { flex-shrink: 0; font-size: 11.5px; }
+.sn-pw-tile-warn-urgent { color: #fca5a5; }
+.sn-pw-tile-warn-urgent .sn-pw-tile-warn-name { color: #ef4444; }
+
+/* ===== Password Expiry: reset window ===== */
+.sn-pw-modal-backdrop { position: fixed; inset: 0; z-index: 2147483647; background: rgba(2, 6, 23, 0.7); display: flex; align-items: center; justify-content: center; font-family: 'Segoe UI', system-ui, sans-serif; }
+.sn-pw-modal { width: min(560px, calc(100vw - 32px)); max-height: calc(100vh - 48px); overflow-y: auto; background: #0f172a; color: #e2e8f0; border: 1px solid #334155; border-top: 4px solid #3b82f6; border-radius: 12px; padding: 18px 20px; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55); font-size: 13.5px; }
+.sn-pw-modal-urgent { border-top-color: #ef4444; }
+.sn-pw-modal-normal { border-top-color: #f87171; }
+.sn-pw-modal-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+.sn-pw-modal-title { font-size: 17px; font-weight: 700; }
+.sn-pw-modal-ask { background: rgba(59, 130, 246, 0.12); border: 1px solid rgba(59, 130, 246, 0.4); color: #bfdbfe; border-radius: 8px; padding: 8px 10px; margin-bottom: 10px; }
+.sn-pw-modal-meta { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 4px; }
+.sn-pw-modal-section { margin-top: 14px; }
+.sn-pw-modal-label { font-size: 11px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: #94a3b8; margin-bottom: 6px; }
+.sn-pw-modal-url { margin-top: 6px; font-size: 11.5px; color: #64748b; word-break: break-all; }
+.sn-pw-modal-date { margin-top: 14px; max-width: 240px; }
+.sn-pw-modal .sn-form-actions { margin-top: 16px; }
+
+.sn-pw-muted { margin-left: 8px; font-size: 11.5px; color: #94a3b8; font-style: italic; }
+.sn-pw-expiry-row { display: flex; align-items: center; gap: 10px; }
+.sn-pw-expiry-row input[type=number] { flex: 1; min-width: 0; }
+.sn-pw-expiry-row input[type=number]:disabled { opacity: 0.6; cursor: not-allowed; }
+.sn-pw-unknown { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: #cbd5e1; white-space: nowrap; cursor: pointer; text-transform: none; letter-spacing: 0; font-weight: 500; }
+.sn-pw-unknown input { width: 15px; height: 15px; accent-color: #3b82f6; cursor: pointer; }
+.sn-pw-expiry-hint { font-size: 11.5px; color: #94a3b8; margin-top: 4px; min-height: 0; }
+.sn-pw-learning { background: rgba(100, 116, 139, 0.2); color: #cbd5e1; border-color: rgba(148, 163, 184, 0.4); }
+.sn-pw-card-learning { border-left-color: #64748b; }
+.sn-pw-learned { color: #94a3b8; font-size: 11.5px; }
+.sn-pw-tile-unknown { margin-top: 4px; font-size: 11.5px; line-height: 1.35; color: #94a3b8; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
+.sn-pw-tile-summary { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#sn-go-passwords .sn-hub-tool-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }

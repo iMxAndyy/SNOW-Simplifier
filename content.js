@@ -1,10 +1,10 @@
 (function () {
   // This one file plays four parts (kept in one file so the updater only needs content.js, styles.css and manifest.json):
-  //  1. the extension's background service worker (no page): turns password-reset detection on/off
+  //  1. the extension's background service worker (no page): turns the every-website reminder bar on/off
   //  2. the ISOLATED-world copy on WLUK pages: publishes the real version for the hub, and lets the hub
   //     reach the extension's storage (Password Expiry data is shared with the reset-page bar)
-  //  3. the ISOLATED-world copy on other sites, only once reset detection is turned on: the
-  //     "did you reset this password?" bar on an account's reset page
+  //  3. the ISOLATED-world password reminder bar: on WLUK/Atos pages always, and on every other site
+  //     once the user turns that on
   //  4. the MAIN-world copy on WLUK pages: the Support Hub (everything after this block)
   if (typeof document === 'undefined') {
     snBackground();
@@ -13,18 +13,20 @@
   try {
     if (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.getManifest === 'function') {
       if (window.top === window.self) {
-        if (location.hostname === 'wluk.service-now.com') {
+        const onServiceNow = location.hostname === 'wluk.service-now.com' || location.hostname === 'atosglobal.service-now.com';
+        if (onServiceNow) {
           document.documentElement.setAttribute('data-sn-simplifier-version', chrome.runtime.getManifest().version);
           snStorageBridge();
         }
-        snResetDetector();
+        snWarningBar(onServiceNow);
       }
       return;
     }
   } catch (e) {}
 
   // =====================================================================
-  // Password Expiry: shared helpers (used by the hub and by the reset-page bar)
+  // Password Expiry: shared helpers (used by the hub and by the reminder bar)
+  // Function declarations only: the reminder bar's copy of this file runs before any const below is reached.
   // No passwords are ever stored: only account names, optional usernames, dates, links and steps.
   // =====================================================================
   function pwToday() {
@@ -33,62 +35,100 @@
   }
 
   // Does this address belong to the account's reset page? ('site' = anywhere on that website, 'page' = that page and below)
-  function pwUrlMatches(acc, href) {
-    if (!acc || !acc.resetUrl || acc.detect === 'off') return false;
-    let target;
-    let here;
-    try { target = new URL(acc.resetUrl); here = new URL(href); } catch (e) { return false; }
-    const host = (h) => String(h || '').toLowerCase().replace(/^www\./, '');
-    if (!host(target.hostname) || host(target.hostname) !== host(here.hostname)) return false;
-    if (acc.detect === 'page') {
-      const path = (u) => decodeURIComponent(u.pathname).replace(/\/+$/, '').toLowerCase();
-      return path(here) === path(target) || path(here).startsWith(`${path(target)}/`);
+  // Every account warns 7 days ahead (or, for ones that can only be changed after expiry, once it has expired)
+  // (Function declarations, not consts: the reset-site copy of this file runs before the code below is reached)
+  function pwWarnDays() { return 7; }
+  function pwWindowOf(acc) { return ['before', 'after', 'any'].includes(acc && acc.resetWindow) ? acc.resetWindow : 'before'; }
+
+  function pwWindowText(acc) {
+    return { before: 'change before it expires', after: 'can be changed now it has expired', any: 'can be changed any time' }[pwWindowOf(acc)];
+  }
+
+  // "Unknown" expiry: the period is worked out from the gaps between recorded resets (the median, so one
+  // early or late reset doesn't throw it off) and keeps adjusting until the user types their own value.
+  function pwIsLearning(acc) { return !!acc && acc.expiryMode === 'learn'; }
+  function pwMedian(nums) {
+    const v = nums.slice().sort((a, b) => a - b);
+    if (!v.length) return null;
+    const mid = Math.floor(v.length / 2);
+    return Math.round(v.length % 2 ? v[mid] : (v[mid - 1] + v[mid]) / 2);
+  }
+  // Record a password change on an account (used by the hub, the reset window and the reminder bar).
+  // Returns the newly worked-out period, if this reset changed it.
+  function pwRecordReset(acc, date, how) {
+    let learned = null;
+    if (pwIsLearning(acc) && acc.lastChanged && date > acc.lastChanged) {
+      const [y1, m1, d1] = acc.lastChanged.split('-').map(Number);
+      const [y2, m2, d2] = date.split('-').map(Number);
+      const gap = Math.round((new Date(y2, m2 - 1, d2) - new Date(y1, m1 - 1, d1)) / 86400000);
+      if (gap >= 1) {
+        acc.learnedGaps = [...(acc.learnedGaps || []), gap].slice(-6);
+        const before = acc.expiryDays;
+        acc.expiryDays = pwMedian(acc.learnedGaps);
+        if (acc.expiryDays !== before) learned = acc.expiryDays;
+      }
     }
-    return true;
+    acc.lastChanged = date;
+    acc.history = [{ date, how: how || 'manual' }, ...(acc.history || [])].slice(0, 20);
+    acc.updatedAt = Date.now();
+    return learned;
   }
 
   function pwDueInfo(acc) {
     if (!acc.lastChanged) return { status: 'unknown', daysLeft: null, due: null };
     const days = Number(acc.expiryDays);
+    if ((!days || days <= 0) && pwIsLearning(acc)) return { status: 'learning', daysLeft: null, due: null };
     if (!days || days <= 0) return { status: 'none', daysLeft: null, due: null };
     const [y, m, d] = acc.lastChanged.split('-').map(Number);
     const due = new Date(y, m - 1, d + days);
     const t = new Date();
     const today = new Date(t.getFullYear(), t.getMonth(), t.getDate());
     const daysLeft = Math.round((due - today) / 86400000);
-    const warn = Number(acc.warnDays ?? 14) || 0;
-    const status = daysLeft < 0 ? 'overdue' : daysLeft === 0 ? 'today' : daysLeft <= warn ? 'soon' : 'ok';
-    return { status, daysLeft, due };
+    const win = pwWindowOf(acc);
+    // 'after' accounts can't be changed until they expire, so they only warn from the expiry date
+    const warn = win === 'after' ? daysLeft <= 0 : daysLeft <= pwWarnDays();
+    const status = daysLeft < 0 ? 'overdue' : daysLeft === 0 ? 'today' : warn ? 'soon' : 'ok';
+    // urgent = can only be changed before it expires (red border on the hub); normal = red text only
+    return { status, daysLeft, due, warn, level: warn ? (win === 'before' ? 'urgent' : 'normal') : null };
   }
 
   // ----- 1. Background service worker -----
   function snBackground() {
-    const DETECTOR_ID = 'sn-pw-reset-detector';
+    const BAR_ID = 'sn-pw-warning-bar';
+    const OLD_DETECTOR_ID = 'sn-pw-reset-detector'; // 1.2.0-1.2.2 reset detection (retired)
     const ALL_SITES = ['<all_urls>'];
     const hasAccess = async () => { try { return await chrome.permissions.contains({ origins: ALL_SITES }); } catch (e) { return false; } };
-    const isRegistered = async () => { try { return (await chrome.scripting.getRegisteredContentScripts({ ids: [DETECTOR_ID] })).length > 0; } catch (e) { return false; } };
+    const isRegistered = async (id = BAR_ID) => { try { return (await chrome.scripting.getRegisteredContentScripts({ ids: [id] })).length > 0; } catch (e) { return false; } };
     const accessPageExists = async () => { try { return (await fetch(chrome.runtime.getURL('password-access.html'))).ok; } catch (e) { return false; } };
 
-    // Keep the reset-page script registered exactly when detection is on and access to all sites is allowed
+    // Keep the reminder-bar script registered on other sites exactly when the user turned that on and allowed access
     async function sync() {
-      const { pwDetect } = await chrome.storage.local.get('pwDetect');
+      // Retire the old reset detection: its script goes, and so does its all-sites access unless the bar now uses it
+      const old = await chrome.storage.local.get(['pwDetect', 'pwEverywhere']);
+      if (await isRegistered(OLD_DETECTOR_ID)) { try { await chrome.scripting.unregisterContentScripts({ ids: [OLD_DETECTOR_ID] }); } catch (e) { /* gone */ } }
+      if (old.pwDetect) {
+        await chrome.storage.local.remove('pwDetect');
+        if (!(old.pwEverywhere && old.pwEverywhere.enabled)) { try { await chrome.permissions.remove({ origins: ALL_SITES }); } catch (e) { /* not granted */ } }
+      }
+      const { pwEverywhere } = await chrome.storage.local.get('pwEverywhere');
       const access = await hasAccess();
-      const want = !!(pwDetect && pwDetect.enabled) && access;
+      const want = !!(pwEverywhere && pwEverywhere.enabled) && access;
       const registered = await isRegistered();
       if (want && !registered) {
         await chrome.scripting.registerContentScripts([{
-          id: DETECTOR_ID, matches: ['<all_urls>'], excludeMatches: ['https://wluk.service-now.com/*'],
+          id: BAR_ID, matches: ['<all_urls>'], excludeMatches: ['https://wluk.service-now.com/*', 'https://atosglobal.service-now.com/*'],
           js: ['content.js'], runAt: 'document_idle', persistAcrossSessions: true
         }]);
       }
-      if (!want && registered) await chrome.scripting.unregisterContentScripts({ ids: [DETECTOR_ID] });
-      if (pwDetect && pwDetect.enabled && !access) await chrome.storage.local.set({ pwDetect: { enabled: false, at: Date.now(), reason: 'access-removed' } });
+      if (!want && registered) await chrome.scripting.unregisterContentScripts({ ids: [BAR_ID] });
+      if (pwEverywhere && pwEverywhere.enabled && !access) await chrome.storage.local.set({ pwEverywhere: { enabled: false, at: Date.now(), reason: 'access-removed' } });
       return want;
     }
 
     async function status() {
-      const { pwDetect } = await chrome.storage.local.get('pwDetect');
-      return { enabled: !!(pwDetect && pwDetect.enabled), access: await hasAccess(), registered: await isRegistered(), pageAvailable: await accessPageExists() };
+      try { await sync(); } catch (e) { /* report what we can */ }
+      const { pwEverywhere } = await chrome.storage.local.get('pwEverywhere');
+      return { enabled: !!(pwEverywhere && pwEverywhere.enabled), access: await hasAccess(), registered: await isRegistered(), pageAvailable: await accessPageExists() };
     }
 
     chrome.runtime.onInstalled.addListener(() => { sync().catch(() => {}); });
@@ -108,13 +148,13 @@
       }
       if (msg.type === 'pw-enabled') {
         return run(async () => {
-          await chrome.storage.local.set({ pwDetect: { enabled: true, at: Date.now() } });
+          await chrome.storage.local.set({ pwEverywhere: { enabled: true, at: Date.now() } });
           return { ok: await sync() };
         });
       }
       if (msg.type === 'pw-disable') {
         return run(async () => {
-          await chrome.storage.local.set({ pwDetect: { enabled: false, at: Date.now() } });
+          await chrome.storage.local.set({ pwEverywhere: { enabled: false, at: Date.now() } });
           await sync();
           try { await chrome.permissions.remove({ origins: ALL_SITES }); } catch (e) { /* already gone */ }
           return { ok: true };
@@ -124,10 +164,10 @@
     });
   }
 
-  // ----- 2. Storage bridge for the hub (ISOLATED world, WLUK pages) -----
-  // Only Password Expiry keys ("pw…") can be read or written through it.
+  // ----- 2. Storage bridge for the hub (ISOLATED world, WLUK and Atos pages) -----
+  // Only Password Expiry keys ("pw…") and the shared personal data ("snShared_…") can be read or written through it.
   function snStorageBridge() {
-    const allowed = (k) => typeof k === 'string' && /^pw[A-Z]/.test(k);
+    const allowed = (k) => typeof k === 'string' && /^(pw[A-Z]|snShared_)/.test(k);
     window.addEventListener('message', (event) => {
       if (event.source !== window) return;
       const m = event.data;
@@ -159,126 +199,183 @@
     });
   }
 
-  // ----- 3. Reset-page bar (ISOLATED world, any site, only while detection is on) -----
-  function snResetDetector() {
-    const STATE_KEY = 'sn-simplifier-pw-bar';
+  // ----- 3. Password reminder bar (ISOLATED world: WLUK/Atos pages always; other sites once turned on) -----
+  // Lists every account in its warning window. Per account: name (opens its reset window), "I've reset the password", "Remind me later" (6 hours).
+  function snWarningBar(onServiceNow) {
+    const SNOOZE_MS = 6 * 3600000;
     let host = null;
-    let lastHref = '';
-    let confirmingUntil = 0; // keep the "Updated" message up for a moment
-
-    const tabState = () => { try { return JSON.parse(sessionStorage.getItem(STATE_KEY) || '{}'); } catch (e) { return {}; } };
-    const saveTabState = (st) => { try { sessionStorage.setItem(STATE_KEY, JSON.stringify(st)); } catch (e) { /* ignore */ } };
+    let root = null;
+    let lastHtml = '';
+    let openId = null; // account whose reset window is open
+    let windowDate = '';
+    const flash = {}; // id -> { text, until }
     const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const fmt = (d) => d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
 
-    function remove() { if (host) { host.remove(); host = null; } }
+    const css = `
+      * { box-sizing: border-box; font-family: 'Segoe UI', system-ui, sans-serif; }
+      .bar { position: fixed; top: 10px; left: 50%; transform: translateX(-50%); width: min(820px, calc(100vw - 20px)); max-height: 50vh; overflow-y: auto;
+        background: #0f172a; color: #e2e8f0; border: 1px solid #334155; border-left: 5px solid #f59e0b; border-radius: 10px;
+        box-shadow: 0 12px 32px rgba(0,0,0,.45); padding: 8px 12px; font-size: 13.5px; line-height: 1.35; }
+      .bar.urgent { border-left-color: #ef4444; border-color: #ef4444; }
+      .head { display: flex; align-items: center; gap: 8px; padding: 2px 0 6px; }
+      .head strong { flex: 1; }
+      .brand { color: #64748b; font-size: 11.5px; }
+      .acc { display: flex; align-items: center; gap: 10px; padding: 6px 0; border-top: 1px solid #1e293b; flex-wrap: wrap; }
+      .who { flex: 1; min-width: 220px; }
+      .name { all: unset; cursor: pointer; font-weight: 700; color: #fbbf24; text-decoration: underline; text-underline-offset: 3px; }
+      .acc.urgent .name { color: #f87171; }
+      .name:hover, .name:focus-visible { color: #fff; }
+      .when { color: #cbd5e1; font-size: 12.5px; margin-left: 6px; }
+      .acc.urgent .when { color: #fca5a5; }
+      .u { color: #94a3b8; font-size: 12px; margin-left: 4px; }
+      .ok { color: #86efac; padding: 6px 0; border-top: 1px solid #1e293b; }
+      button.b { font: inherit; font-size: 12.5px; border-radius: 6px; padding: 5px 10px; cursor: pointer; border: 1px solid #334155; background: #1e293b; color: #e2e8f0; white-space: nowrap; }
+      button.b:hover { border-color: #64748b; }
+      button.yes { background: #16a34a; border-color: #16a34a; color: #fff; font-weight: 600; }
+      button.yes:hover { background: #15803d; }
+      .backdrop { position: fixed; inset: 0; background: rgba(2,6,23,.7); display: flex; align-items: center; justify-content: center; }
+      .win { width: min(560px, calc(100vw - 32px)); max-height: calc(100vh - 48px); overflow-y: auto; background: #0f172a; color: #e2e8f0; border: 1px solid #334155;
+        border-top: 4px solid #f59e0b; border-radius: 12px; padding: 18px 20px; box-shadow: 0 24px 60px rgba(0,0,0,.55); font-size: 13.5px; line-height: 1.45; }
+      .win.urgent { border-top-color: #ef4444; }
+      .win-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+      .win-title { font-size: 17px; font-weight: 700; }
+      .x { all: unset; cursor: pointer; color: #94a3b8; font-size: 20px; padding: 0 6px; }
+      .meta { color: #cbd5e1; }
+      .advice { margin: 10px 0 0; padding: 7px 10px; border-radius: 6px; border-left: 3px solid #f59e0b; background: rgba(245,158,11,.10); color: #fde68a; }
+      .win.urgent .advice { border-left-color: #ef4444; background: rgba(239,68,68,.10); color: #fecaca; }
+      .label { margin: 14px 0 6px; font-size: 11px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: #94a3b8; }
+      a.link { display: inline-block; background: #1d4ed8; color: #fff; text-decoration: none; padding: 7px 12px; border-radius: 6px; font-weight: 600; }
+      a.link:hover { background: #2563eb; }
+      .url { margin-top: 6px; font-size: 11.5px; color: #64748b; word-break: break-all; }
+      .steps { padding: 10px 12px; background: #0b1220; border: 1px solid #1e293b; border-radius: 8px; white-space: pre-wrap; color: #cbd5e1; }
+      .muted { color: #94a3b8; }
+      input[type=date] { font: inherit; background: #0b1220; color: #e2e8f0; border: 1px solid #334155; border-radius: 6px; padding: 7px 10px; color-scheme: dark; }
+      .actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 16px; }
+      .err { color: #fca5a5; font-size: 12.5px; margin-top: 6px; }`;
+
+    function ensureHost() {
+      if (host && host.isConnected) return true;
+      if (!document.body) return false;
+      host = document.createElement('div');
+      host.setAttribute('data-sn-simplifier', 'pw-bar');
+      host.style.cssText = 'all: initial; position: fixed; z-index: 2147483647; top: 0; left: 0; width: 0; height: 0;';
+      root = host.attachShadow({ mode: 'open' });
+      root.addEventListener('click', onClick);
+      root.addEventListener('input', (e) => { if (e.target && e.target.id === 'date') windowDate = e.target.value; });
+      root.addEventListener('keydown', (e) => { if (e.key === 'Escape' && openId) { openId = null; check(); } });
+      document.body.appendChild(host);
+      lastHtml = '';
+      return true;
+    }
+    function remove() { if (host) { host.remove(); host = null; root = null; lastHtml = ''; } }
+
+    async function load() {
+      try { return await chrome.storage.local.get(['pwAccounts', 'pwSnooze', 'pwEverywhere']); } catch (e) { return null; }
+    }
 
     async function check() {
-      lastHref = location.href;
-      if (Date.now() < confirmingUntil) return;
-      let data;
-      try { data = await chrome.storage.local.get(['pwAccounts', 'pwDetect']); } catch (e) { remove(); return; }
-      if (!data.pwDetect || !data.pwDetect.enabled) { remove(); return; }
-      const st = tabState();
-      const today = pwToday();
-      const matches = (data.pwAccounts || []).filter((a) => pwUrlMatches(a, location.href) && !(st.done || []).includes(a.id) && a.lastChanged !== today);
-      if (!matches.length || st.hidden) { remove(); return; }
-      render(matches, st.pill ? 'pill' : 'bar');
+      const data = await load();
+      if (!data) { remove(); return; }
+      if (!onServiceNow && !(data.pwEverywhere && data.pwEverywhere.enabled)) { remove(); return; }
+      const now = Date.now();
+      const snooze = data.pwSnooze || {};
+      const accounts = Array.isArray(data.pwAccounts) ? data.pwAccounts : [];
+      const due = accounts
+        .map((a) => ({ a, info: pwDueInfo(a) }))
+        .filter((x) => x.info.warn && !(snooze[x.a.id] > now))
+        .sort((x, y) => ((x.info.level === 'urgent' ? 0 : 1) - (y.info.level === 'urgent' ? 0 : 1)) || (x.info.daysLeft - y.info.daysLeft));
+      const flashes = Object.entries(flash).filter(([, f]) => f.until > now);
+      const winAcc = openId ? accounts.find((a) => a.id === openId) : null;
+      if (openId && !winAcc) openId = null;
+      if (!due.length && !flashes.length && !winAcc) { remove(); return; }
+      if (!ensureHost()) return;
+      const html = `<style>${css}</style>${(due.length || flashes.length) ? barHtml(due, flashes) : ''}${winAcc ? windowHtml(winAcc) : ''}`;
+      if (html !== lastHtml) { root.innerHTML = html; lastHtml = html; }
     }
 
-    async function markReset(ids) {
+    function barHtml(due, flashes) {
+      const urgent = due.some((x) => x.info.level === 'urgent');
+      const title = due.length === 1 ? 'A password needs changing' : due.length ? `${due.length} passwords need changing` : 'Password reminders';
+      return `<div class="bar${urgent ? ' urgent' : ''}" role="region" aria-label="Password reminders">
+        <div class="head"><span>🔑</span><strong>${title}</strong><span class="brand">SNOW Simplifier</span></div>
+        ${due.map(({ a, info }) => `<div class="acc ${info.level}">
+          <div class="who"><button class="name" data-a="open" data-id="${esc(a.id)}" title="Show the link, steps and date for ${esc(a.name)}">${esc(a.name)}</button>${a.username ? `<span class="u">(${esc(a.username)})</span>` : ''}
+            <span class="when">${esc(pwStatusPill(info).text)} · ${esc(pwWindowText(a))}</span></div>
+          <button class="b yes" data-a="done" data-id="${esc(a.id)}">I've reset the password</button>
+          <button class="b" data-a="later" data-id="${esc(a.id)}" title="Hide this one for 6 hours">Remind me later</button>
+        </div>`).join('')}
+        ${flashes.map(([, f]) => `<div class="ok">✓ ${esc(f.text)}</div>`).join('')}
+      </div>`;
+    }
+
+    function windowHtml(a) {
+      const info = pwDueInfo(a);
+      const adv = pwAdvice(a, info);
+      const today = pwToday();
+      if (!windowDate) windowDate = today;
+      return `<div class="backdrop" data-a="backdrop"><div class="win${info.level === 'urgent' ? ' urgent' : ''}" role="dialog" aria-label="Reset ${esc(a.name)}">
+        <div class="win-head"><span class="win-title">🔑 ${esc(a.name)}</span><button class="x" data-a="close" title="Close">×</button></div>
+        <div class="meta">${esc(pwStatusPill(info).text)} · ${esc(pwWindowText(a))}${a.username ? ` · 👤 ${esc(a.username)}` : ''}</div>
+        ${adv ? `<div class="advice">${esc(adv.text)}</div>` : ''}
+        <div class="label">Where to change it</div>
+        ${a.resetUrl ? `<a class="link" href="${esc(a.resetUrl)}" target="_blank" rel="noopener noreferrer">Open the reset page ↗</a><div class="url">${esc(a.resetUrl)}</div>`
+          : '<div class="muted">There\'s no web page for this one: follow the steps below.</div>'}
+        <div class="label">How to change it</div>
+        ${a.instructions ? `<div class="steps">${esc(a.instructions)}</div>` : '<div class="muted">No steps saved. Add some on the Password Expiry page in the Support Hub.</div>'}
+        <div class="label">Date the password was changed</div>
+        <input type="date" id="date" value="${esc(windowDate)}" max="${today}" />
+        <div class="err" id="err"></div>
+        <div class="actions"><button class="b" data-a="close">Close</button><button class="b yes" data-a="save" data-id="${esc(a.id)}">Password reset</button></div>
+      </div></div>`;
+    }
+
+    async function markReset(id, date) {
       const { pwAccounts } = await chrome.storage.local.get('pwAccounts');
       const list = Array.isArray(pwAccounts) ? pwAccounts : [];
-      const today = pwToday();
-      const names = [];
-      list.forEach((a) => {
-        if (!ids.includes(a.id)) return;
-        a.lastChanged = today;
-        a.history = [{ date: today, how: 'detected' }, ...(a.history || [])].slice(0, 20);
-        a.updatedAt = Date.now();
-        const due = pwDueInfo(a);
-        names.push(`${a.name}${due.due ? ` (next change due ${due.due.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })})` : ''}`);
-      });
+      const a = list.find((x) => x.id === id);
+      if (!a) return;
+      const learned = pwRecordReset(a, date, 'manual');
+      const due = pwDueInfo(a);
+      flash[id] = { text: `${a.name}: recorded${learned ? `. Expiry period worked out as ${learned} days` : ''}${due.due ? `, next change due ${fmt(due.due)}` : ''}.`, until: Date.now() + (learned ? 6000 : 4000) };
+      setTimeout(check, 4100);
       await chrome.storage.local.set({ pwAccounts: list });
-      const st = tabState();
-      st.done = [...new Set([...(st.done || []), ...ids])];
-      saveTabState(st);
-      return names;
     }
 
-    function render(accounts, mode) {
-      if (!host) {
-        host = document.createElement('div');
-        host.setAttribute('data-sn-simplifier', 'pw-bar');
-        host.style.cssText = 'all: initial; position: fixed; z-index: 2147483647; top: 0; left: 0; width: 0; height: 0;';
-        host.attachShadow({ mode: 'open' });
-        (document.body || document.documentElement).appendChild(host);
-      }
-      const root = host.shadowRoot;
-      const who = (a) => `<strong>${esc(a.name)}</strong>${a.username ? ` <span class="u">(${esc(a.username)})</span>` : ''}`;
-      const css = `
-        * { box-sizing: border-box; font-family: 'Segoe UI', system-ui, sans-serif; }
-        .bar { position: fixed; top: 12px; left: 50%; transform: translateX(-50%); width: min(720px, calc(100vw - 24px)); background: #0f172a; color: #e2e8f0;
-          border: 1px solid #334155; border-left: 4px solid #f59e0b; border-radius: 10px; box-shadow: 0 12px 32px rgba(0,0,0,.45); padding: 12px 14px; font-size: 14px; line-height: 1.4; }
-        .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-        .msg { flex: 1; min-width: 220px; }
-        .u { color: #94a3b8; font-weight: 400; }
-        .sub { color: #94a3b8; font-size: 12px; margin-top: 2px; }
-        .acc { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 0; border-top: 1px solid #1e293b; }
-        button { font: inherit; font-size: 13px; border-radius: 6px; padding: 6px 12px; cursor: pointer; border: 1px solid #334155; background: #1e293b; color: #e2e8f0; }
-        button.yes { background: #16a34a; border-color: #16a34a; color: #fff; font-weight: 600; }
-        button.x { background: transparent; border: none; color: #94a3b8; font-size: 18px; padding: 2px 6px; }
-        .done { border-left-color: #22c55e; }
-        .pill { position: fixed; right: 16px; bottom: 16px; background: #0f172a; color: #fde68a; border: 1px solid #f59e0b; border-radius: 999px;
-          padding: 8px 14px; font-size: 13px; font-weight: 600; box-shadow: 0 8px 24px rgba(0,0,0,.4); cursor: pointer; }`;
-      if (mode === 'pill') {
-        root.innerHTML = `<style>${css}</style><button class="pill" data-a="expand" title="SNOW Simplifier: did you reset a password here?">🔑 Password reset done?</button>`;
-      } else if (accounts.length === 1) {
-        const a = accounts[0];
-        root.innerHTML = `<style>${css}</style><div class="bar" role="dialog" aria-label="Password reset detected"><div class="row">
-          <span style="font-size:18px">🔑</span>
-          <div class="msg">Password reset page for ${who(a)}. Did you reset its password?<div class="sub">SNOW Simplifier · Yes records today as the date it was last changed.</div></div>
-          <button class="yes" data-a="yes" data-id="${esc(a.id)}">Yes, I reset it</button>
-          <button data-a="later">Not yet</button>
-          <button class="x" data-a="hide" title="Don't ask again on this tab">×</button>
-        </div></div>`;
-      } else {
-        root.innerHTML = `<style>${css}</style><div class="bar" role="dialog" aria-label="Password reset detected"><div class="row">
-          <span style="font-size:18px">🔑</span>
-          <div class="msg">Password reset page for ${accounts.length} of your accounts. Which did you reset?<div class="sub">SNOW Simplifier · Yes records today as the date it was last changed.</div></div>
-          <button data-a="later">Not yet</button>
-          <button class="x" data-a="hide" title="Don't ask again on this tab">×</button>
-        </div>
-        ${accounts.map((a) => `<div class="acc"><span>${who(a)}</span><button class="yes" data-a="yes" data-id="${esc(a.id)}">Yes, I reset it</button></div>`).join('')}</div>`;
-      }
-      root.querySelectorAll('[data-a]').forEach((btn) => btn.addEventListener('click', async () => {
-        const action = btn.getAttribute('data-a');
-        const st = tabState();
-        if (action === 'expand') { st.pill = false; saveTabState(st); check(); return; }
-        if (action === 'later') { st.pill = true; saveTabState(st); check(); return; }
-        if (action === 'hide') { st.hidden = true; saveTabState(st); remove(); return; }
-        if (action === 'yes') {
+    async function onClick(e) {
+      const btn = e.target.closest('[data-a]');
+      if (!btn) return;
+      const action = btn.getAttribute('data-a');
+      const id = btn.getAttribute('data-id');
+      if (action === 'backdrop' && e.target !== btn) return; // clicks inside the window
+      if (action === 'open') { openId = id; windowDate = pwToday(); check(); return; }
+      if (action === 'close' || action === 'backdrop') { openId = null; check(); return; }
+      try {
+        if (action === 'done') { btn.disabled = true; await markReset(id, pwToday()); return; }
+        if (action === 'later') {
           btn.disabled = true;
-          if (accounts.length === 1) confirmingUntil = Date.now() + 5000; // the save below triggers a re-check
-          let names;
-          try { names = await markReset([btn.getAttribute('data-id')]); } catch (e) { confirmingUntil = 0; btn.disabled = false; return; }
-          const bar = root.querySelector('.bar');
-          if (bar && accounts.length === 1) {
-            confirmingUntil = Date.now() + 5000;
-            bar.classList.add('done');
-            bar.innerHTML = `<div class="row"><span style="font-size:18px">✅</span><div class="msg">Updated: ${esc(names.join(', '))}.<div class="sub">SNOW Simplifier</div></div></div>`;
-            setTimeout(() => { confirmingUntil = 0; check(); }, 5000);
-          } else {
-            check();
-          }
+          const { pwSnooze } = await chrome.storage.local.get('pwSnooze');
+          const next = {};
+          const now = Date.now();
+          Object.entries(pwSnooze || {}).forEach(([k, v]) => { if (v > now) next[k] = v; });
+          next[id] = now + SNOOZE_MS;
+          await chrome.storage.local.set({ pwSnooze: next });
+          return;
         }
-      }));
+        if (action === 'save') {
+          const date = (root.getElementById('date') || {}).value || '';
+          if (!date || date > pwToday()) { const err = root.getElementById('err'); if (err) err.textContent = 'Pick the date you changed it (today or earlier).'; return; }
+          openId = null;
+          await markReset(id, date);
+        }
+      } catch (err) { /* the extension was reloaded: this page needs a refresh */ remove(); }
     }
 
-    check();
-    setInterval(() => { if (location.href !== lastHref) check(); }, 1500);
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', check); else check();
+    setInterval(check, 60000); // snoozes ending, a new day
     try {
       chrome.storage.onChanged.addListener((changes, area) => {
-        if (area === 'local' && (changes.pwAccounts || changes.pwDetect)) check();
+        if (area === 'local' && (changes.pwAccounts || changes.pwSnooze || changes.pwEverywhere)) check();
       });
     } catch (e) { /* extension reloaded */ }
   }
@@ -286,11 +383,15 @@
   if (window.top !== window.self) return;
 
   // Version & GitHub Auto-Check Config
-  const FALLBACK_VERSION = '1.1.1'; // Only used if the manifest version can't be read
+  const FALLBACK_VERSION = '1.2.5'; // Only used if the manifest version can't be read
   const GITHUB_API_MANIFEST_URL = 'https://api.github.com/repos/iMxAndyy/SNOW-Simplifier/contents/manifest.json?ref=main';
   const GITHUB_RAW_MANIFEST_URL = 'https://raw.githubusercontent.com/iMxAndyy/SNOW-Simplifier/main/manifest.json';
 
-  const DEFAULT_GROUP = 'UK.RailOps.Level2.Darl.Worldline';
+  // The hub runs on both WLUK and Atos ServiceNow; requests go to whichever site it's on
+  const IS_ATOS = location.hostname === 'atosglobal.service-now.com';
+  const INSTANCE_NAME = IS_ATOS ? 'Atos' : 'WLUK';
+  // On Atos the default group is your first Atos group (looked up once, then remembered)
+  let DEFAULT_GROUP = IS_ATOS ? (localStorage.getItem('sn_helper_default_group') || '') : 'UK.RailOps.Level2.Darl.Worldline';
   const POLL_INTERVAL_MS = 30000; // 30 seconds
   const UPDATE_CHECK_INTERVAL_MS = 1800000; // 30 minutes
 
@@ -709,6 +810,18 @@
     }
   }
 
+  // First time on Atos: default the queue, Case and Change Management to your first Atos group
+  function adoptAtosDefaultGroup(group) {
+    DEFAULT_GROUP = group;
+    localStorage.setItem('sn_helper_default_group', group);
+    if (!selectedGroup) { selectedGroup = group; localStorage.setItem('sn_helper_group', group); }
+    if (!chgSelectedGroup) { chgSelectedGroup = group; localStorage.setItem('sn_helper_chg_group', group); }
+    try { updateDropdowns(); } catch (e) { /* not built yet */ }
+    try { updateChangeDropdowns(); } catch (e) { /* not built yet */ }
+    fetchTickets();
+    fetchChanges();
+  }
+
   async function fetchUserGroups() {
     const token = getAuthToken();
     const userId = await resolveCurrentUserId();
@@ -721,6 +834,7 @@
       if (res.ok) {
         const data = (await res.json()).result || [];
         userMemberGroups = data.map(item => item.group?.display_value).filter(Boolean);
+        if (IS_ATOS && !DEFAULT_GROUP && userMemberGroups.length) adoptAtosDefaultGroup(userMemberGroups[0]);
         
         if (!notificationGroup) {
           notificationGroup = userMemberGroups.length > 0 ? userMemberGroups[0] : DEFAULT_GROUP;
@@ -737,7 +851,7 @@
   }
 
   function updateNotificationGroupDropdowns() {
-    const allKnownGroups = new Set([DEFAULT_GROUP, ...userMemberGroups]);
+    const allKnownGroups = new Set([DEFAULT_GROUP, ...userMemberGroups].filter(Boolean));
     if (notificationGroup) allKnownGroups.add(notificationGroup);
     allTickets.forEach(t => {
       if (t.assignment_group?.display_value) allKnownGroups.add(t.assignment_group.display_value);
@@ -852,7 +966,7 @@
         <div class="sn-hub-main-area">
           <div class="sn-hub-wrapper" id="sn-hub-wrapper">
             <div class="sn-hub-hero">
-              <h1>Support Hub <span style="font-size: 14px; font-weight: 500; color: #64748b; vertical-align: middle;">v${localVer}</span></h1>
+              <h1>Support Hub ${IS_ATOS ? '<span class="sn-instance-badge" title="Showing tickets from Atos ServiceNow">Atos</span> ' : ''}<span style="font-size: 14px; font-weight: 500; color: #64748b; vertical-align: middle;">v${localVer}</span></h1>
               <p>Fast-access operational workspace for ServiceNow. Triage incoming unassigned tickets, search existing cases, or review change requests while background monitoring runs continuously.</p>
               
               <div class="sn-hub-search-wrap">
@@ -906,7 +1020,7 @@
                 </div>
               </div>
             </div>
-			<div class="sn-hub-section-divider">Personal Workspace & Tools (Saved Locally)</div>
+			<div class="sn-hub-section-divider">Personal Workspace & Tools (Saved in this browser · shared by WLUK and Atos)</div>
             <div class="sn-hub-tools-grid">
               <div class="sn-hub-tool-card" id="sn-go-mine">
                 <div class="sn-hub-tool-top">
@@ -1367,16 +1481,21 @@
             <div class="sn-links-form-title">
               <span id="sn-pw-form-heading">🔑 Add account</span>
             </div>
+            <div class="sn-pw-preset-row" id="sn-pw-preset-row">
+              <label class="sn-form-field">
+                <span>Standard account</span>
+                <select id="sn-pw-preset" class="sn-links-input">
+                  <option value="">Custom account (fill in yourself)</option>
+                </select>
+              </label>
+              <div class="sn-pw-preset-hint" id="sn-pw-preset-hint">Pick one of the team's standard accounts to fill in its reset link, steps and expiry for you.</div>
+            </div>
             <div class="sn-form-grid sn-bug-form-grid">
               <label class="sn-form-field sn-span-2">
                 <span>Account name *</span>
                 <input type="text" id="sn-pw-name" class="sn-links-input" placeholder="e.g. Darwin admin (PROD)" autocomplete="off" />
               </label>
-              <label class="sn-form-field">
-                <span>System / website</span>
-                <input type="text" id="sn-pw-system" class="sn-links-input" placeholder="e.g. Darwin, AD, VPN" autocomplete="off" />
-              </label>
-              <label class="sn-form-field">
+              <label class="sn-form-field sn-span-2">
                 <span>Username (optional)</span>
                 <input type="text" id="sn-pw-username" class="sn-links-input" placeholder="Never the password" autocomplete="off" />
               </label>
@@ -1384,25 +1503,27 @@
                 <span>Password last changed</span>
                 <input type="date" id="sn-pw-last" class="sn-links-input" />
               </label>
-              <label class="sn-form-field">
+              <div class="sn-form-field">
                 <span>Expires every (days)</span>
-                <input type="number" id="sn-pw-expiry" class="sn-links-input" min="1" placeholder="Blank = never" />
-              </label>
-              <label class="sn-form-field">
-                <span>Warn me (days before)</span>
-                <input type="number" id="sn-pw-warn" class="sn-links-input" min="0" />
-              </label>
+                <div class="sn-pw-expiry-row">
+                  <input type="number" id="sn-pw-expiry" class="sn-links-input" min="1" placeholder="Blank = never" />
+                  <label class="sn-pw-unknown" title="Work the expiry period out from the time between your resets">
+                    <input type="checkbox" id="sn-pw-expiry-unknown" /> Unknown
+                  </label>
+                </div>
+                <div class="sn-pw-expiry-hint" id="sn-pw-expiry-hint"></div>
+              </div>
               <label class="sn-form-field sn-span-2">
-                <span>Reset page link</span>
-                <input type="url" id="sn-pw-url" class="sn-links-input" placeholder="https://…" autocomplete="off" />
-              </label>
-              <label class="sn-form-field">
-                <span>Spot visits to the reset page</span>
-                <select id="sn-pw-detect-mode" class="sn-links-input">
-                  <option value="site">Anywhere on that website</option>
-                  <option value="page">That page only</option>
-                  <option value="off">Don't spot it</option>
+                <span>When can it be changed?</span>
+                <select id="sn-pw-window" class="sn-links-input">
+                  <option value="before">Only before it expires (urgent warnings 7 days ahead)</option>
+                  <option value="any">Any time, even after expiry (warnings 7 days ahead)</option>
+                  <option value="after">Only once it has expired (warns from the expiry date)</option>
                 </select>
+              </label>
+              <label class="sn-form-field sn-span-full">
+                <span>Reset page link (the page you use to change the password, if there is one)</span>
+                <input type="url" id="sn-pw-url" class="sn-links-input" placeholder="https://…" autocomplete="off" />
               </label>
               <label class="sn-form-field sn-span-full">
                 <span>How to reset it (steps)</span>
@@ -1838,7 +1959,7 @@
     const groupSelect = document.getElementById('sn-group-select');
     if (!groupSelect) return;
 
-    const uniqueGroups = new Set([DEFAULT_GROUP, ...userMemberGroups]);
+    const uniqueGroups = new Set([DEFAULT_GROUP, ...userMemberGroups].filter(Boolean));
     const uniqueStates = new Set();
 
     allTickets.forEach((t) => {
@@ -2257,7 +2378,7 @@
     const groupSelect = document.getElementById('sn-chg-group-select');
     if (!groupSelect) return;
 
-    const uniqueGroups = new Set([DEFAULT_GROUP, ...userMemberGroups]);
+    const uniqueGroups = new Set([DEFAULT_GROUP, ...userMemberGroups].filter(Boolean));
     const uniqueApprovals = new Set();
 
     allTickets.forEach((t) => {
@@ -2274,7 +2395,8 @@
     const sortedGroups = Array.from(uniqueGroups).sort((a, b) => a.localeCompare(b));
     const sortedApprovals = Array.from(uniqueApprovals).sort((a, b) => a.localeCompare(b));
 
-    if (!chgSelectedApprovals) {
+    // Pick every approval status by default, but only once there are changes to take them from
+    if (!chgSelectedApprovals && sortedApprovals.length) {
       chgSelectedApprovals = [...sortedApprovals];
     }
 
@@ -2434,8 +2556,8 @@
 
     if (chgSelectedApprovals && chgSelectedApprovals.length > 0) {
       filtered = filtered.filter((c) => chgSelectedApprovals.includes(getVal(c.approval) || 'Not Yet Requested'));
-    } else {
-      filtered = [];
+    } else if (chgSelectedApprovals) {
+      filtered = []; // you've unticked every approval status
     }
 
     if (chgExcludedStates.length > 0) {
@@ -2906,6 +3028,7 @@
 
   function saveUserLinksToStorage() {
     localStorage.setItem('sn_helper_user_links', JSON.stringify(userLinks));
+    pushSharedData('sn_helper_user_links');
     const hubBadge = document.getElementById('sn-hub-links-count');
     if (hubBadge) {
       hubBadge.innerText = `${userLinks.length} Saved`;
@@ -3435,9 +3558,27 @@
     return Array.isArray(v) ? v : [];
   }
 
-  function loadTicketData() {
+  // Ticket notes/tasks are shared between WLUK and Atos, but each site only sees its own tickets:
+  // stored WLUK entries are keyed "INC0012345", Atos ones "atos:INC0012345". ticketData is this site's view.
+  const TICKET_KEY_PREFIX = IS_ATOS ? 'atos:' : '';
+  const isOwnTicketKey = (k) => (IS_ATOS ? k.startsWith('atos:') : !k.includes(':'));
+
+  function loadAllTicketData() {
     const v = loadStoredJson(TICKET_DATA_KEY, {});
     return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  }
+
+  function loadTicketData() {
+    const all = loadAllTicketData();
+    const view = {};
+    Object.keys(all).forEach((k) => { if (isOwnTicketKey(k)) view[k.slice(TICKET_KEY_PREFIX.length)] = all[k]; });
+    return view;
+  }
+
+  // Tickets on the other site linked to a known bug (shown as "+N on WLUK/Atos")
+  function otherSiteBugTicketCount(bugId) {
+    const all = loadAllTicketData();
+    return Object.keys(all).filter((k) => !isOwnTicketKey(k) && (all[k].bugIds || []).includes(bugId)).length;
   }
 
   let knownBugs = loadKnownBugs();
@@ -3495,7 +3636,7 @@
       t.remove();
     });
     container.appendChild(t);
-    setTimeout(() => { if (t.parentNode) t.remove(); }, 8000);
+    if (!(action && action.sticky)) setTimeout(() => { if (t.parentNode) t.remove(); }, 8000);
   }
 
   function showOverlay() {
@@ -3536,12 +3677,23 @@
     });
   }
 
+  let pendingTicketPush = Promise.resolve();
   function persist(key, value) {
     try {
-      localStorage.setItem(key, JSON.stringify(value));
+      if (key === TICKET_DATA_KEY) {
+        // Write this site's entries back into the shared store, leaving the other site's untouched
+        const all = loadAllTicketData();
+        Object.keys(all).forEach((k) => { if (isOwnTicketKey(k)) delete all[k]; });
+        Object.keys(value).forEach((n) => { all[TICKET_KEY_PREFIX + n] = value[n]; });
+        localStorage.setItem(key, JSON.stringify(all));
+      } else {
+        localStorage.setItem(key, JSON.stringify(value));
+      }
     } catch (e) {
       alert('Could not save (browser storage may be full).');
     }
+    const push = pushSharedData(key);
+    if (key === TICKET_DATA_KEY) pendingTicketPush = push;
   }
 
   function saveTicketData() {
@@ -3563,6 +3715,110 @@
     if (currentView === 'mine') renderMineTable();
     if (currentView === 'bugs') renderBugs();
     if (workspaceTicket) renderWorkspacePanel();
+  }
+
+  // ----- Personal data shared between WLUK and Atos (through the extension's storage) -----
+  // Each site keeps a copy in its own localStorage (so everything still reads it synchronously);
+  // every save is pushed to the extension's storage, and changes from the other site are pulled in.
+  const SHARED_DATA = { sn_helper_ticket_data: 'snShared_ticket_data', sn_helper_known_bugs: 'snShared_known_bugs', sn_helper_user_links: 'snShared_user_links' };
+  const SHARED_SYNCED_KEY = 'sn_helper_shared_synced';
+
+  function pushSharedData(localKey) {
+    const extKey = SHARED_DATA[localKey];
+    if (!extKey || typeof pwBridge === 'undefined') return Promise.resolve();
+    const raw = localStorage.getItem(localKey);
+    if (raw === null) return Promise.resolve();
+    // Mark it as on its way, so a sync in another tab of this site doesn't swap it for the older shared copy meanwhile
+    const pendingKey = `sn_helper_sharing_${localKey}`;
+    try { localStorage.setItem(pendingKey, raw); } catch (e) { /* ignore */ }
+    return pwBridge.call('set', { items: { [extKey]: raw } }).then((r) => {
+      if (!r.ok) console.warn('SNOW Simplifier: couldn\'t share', localKey, r.error);
+      if (localStorage.getItem(pendingKey) === raw) localStorage.removeItem(pendingKey);
+    });
+  }
+
+  // Union of two lists of { id } items; for the same id, the more recently updated wins
+  function mergeById(a, b) {
+    const out = new Map();
+    [...(Array.isArray(a) ? a : []), ...(Array.isArray(b) ? b : [])].forEach((x) => {
+      if (!x || !x.id) return;
+      const cur = out.get(x.id);
+      if (!cur || (x.updatedAt || x.createdAt || 0) > (cur.updatedAt || cur.createdAt || 0)) out.set(x.id, x);
+    });
+    return [...out.values()];
+  }
+
+  function mergeSharedValue(localKey, a, b) {
+    if (localKey !== TICKET_DATA_KEY) return mergeById(a, b);
+    const out = Object.assign({}, a || {});
+    Object.keys(b || {}).forEach((k) => {
+      const x = out[k];
+      const y = b[k];
+      if (!x) { out[k] = y; return; }
+      out[k] = Object.assign({}, x, y, {
+        bugIds: [...new Set([...(x.bugIds || []), ...(y.bugIds || [])])],
+        notes: mergeById(x.notes, y.notes),
+        tasks: mergeById(x.tasks, y.tasks)
+      });
+    });
+    return out;
+  }
+
+  const hasData = (raw) => { try { const v = JSON.parse(raw); return Array.isArray(v) ? v.length > 0 : !!(v && Object.keys(v).length); } catch (e) { return false; } };
+
+  // Bring in the shared copies. The first time on each site, anything already saved here is merged in rather than replaced.
+  // Tabs of the same site take turns (a browser lock), so two tabs opening together can't
+  // overwrite each other's newer copy with an older one
+  function pullSharedData(extKeys, timeoutMs) {
+    if (navigator.locks && typeof navigator.locks.request === 'function') {
+      return navigator.locks.request('sn_helper_shared_sync', () => pullSharedDataNow(extKeys, timeoutMs)).catch(() => false);
+    }
+    return pullSharedDataNow(extKeys, timeoutMs);
+  }
+
+  async function pullSharedDataNow(extKeys, timeoutMs) {
+    const wanted = extKeys || Object.values(SHARED_DATA);
+    const pushes = [];
+    const r = await pwBridge.call('get', { keys: wanted }, timeoutMs);
+    if (!r.ok) return false;
+    const firstTime = localStorage.getItem(SHARED_SYNCED_KEY) !== '1';
+    let changed = false;
+    Object.keys(SHARED_DATA).forEach((localKey) => {
+      const extKey = SHARED_DATA[localKey];
+      if (!wanted.includes(extKey)) return;
+      const ext = r.data[extKey];
+      const local = localStorage.getItem(localKey);
+      if (ext === undefined || ext === null) {
+        if (hasData(local)) pushes.push(pushSharedData(localKey));
+        return;
+      }
+      if (ext === local) return;
+      if (local !== null && localStorage.getItem(`sn_helper_sharing_${localKey}`) === local) return; // ours is newer and still being shared
+      let next = ext;
+      if (firstTime && hasData(local)) {
+        try { next = JSON.stringify(mergeSharedValue(localKey, JSON.parse(ext), JSON.parse(local))); } catch (e) { next = ext; }
+      }
+      localStorage.setItem(localKey, next);
+      if (next !== ext) pushes.push(pushSharedData(localKey));
+      changed = true;
+    });
+    await Promise.all(pushes); // finish sharing before the next tab takes its turn
+    if (firstTime) localStorage.setItem(SHARED_SYNCED_KEY, '1');
+    if (changed) {
+      ticketData = loadTicketData();
+      knownBugs = loadKnownBugs();
+      try { userLinks = JSON.parse(localStorage.getItem('sn_helper_user_links') || '[]'); } catch (e) { userLinks = []; }
+      if (document.getElementById('sn-helper-overlay')) {
+        afterPersonalDataChange();
+        try { renderUserLinks(); } catch (e) { /* ignore */ }
+        const hubBadge = document.getElementById('sn-hub-links-count');
+        if (hubBadge) {
+          hubBadge.innerText = `${userLinks.length} Saved`;
+          hubBadge.style.background = userLinks.length > 0 ? '#2563eb' : '#334155';
+        }
+      }
+    }
+    return true;
   }
 
   function initPersonalDataCrossTabSync() {
@@ -3691,8 +3947,9 @@
   // Only one ServiceNow tab checks at a time, so each reminder fires once
   function checkTaskReminders() {
     if (navigator.locks && typeof navigator.locks.request === 'function') {
-      navigator.locks.request('sn_helper_task_reminders', async () => {
+      navigator.locks.request('sn_helper_shared_sync', async () => {
         runTaskReminderCheck();
+        await pendingTicketPush; // let the claim reach the shared copy before another tab checks
       }).catch(() => runTaskReminderCheck());
     } else {
       runTaskReminderCheck();
@@ -3929,7 +4186,8 @@
   // ISOLATED-world bridge, so the reset-page bar on other sites can update it too.
   // =====================================================================
   let pwAccounts = [];
-  let pwDetect = { enabled: false };
+  let pwDetect = { enabled: false }; // the "show the reminder bar on every website" setting (pwEverywhere)
+  let pwSnooze = {};
   let pwStatus = null; // { enabled, access, registered, pageAvailable } from the background
   let pwBridgeOk = null; // null = not tried yet
   let pwFilter = 'all';
@@ -3943,7 +4201,10 @@
         const done = pending.get(e.data.id);
         if (done) { pending.delete(e.data.id); done(e.data); }
       } else if (e.data.__snsimp === 'changed') {
-        loadPwData().then(() => { if ((e.data.keys || []).includes('pwDetect')) refreshPwStatus(); });
+        const keys = e.data.keys || [];
+        const shared = keys.filter((k) => k.startsWith('snShared_'));
+        if (shared.length) pullSharedData(shared);
+        if (keys.some((k) => k.startsWith('pw'))) loadPwData().then(() => { if (keys.includes('pwEverywhere')) refreshPwStatus(); });
       }
     });
     function call(op, extra, timeoutMs = 6000) {
@@ -3958,13 +4219,14 @@
   })();
 
   async function loadPwData() {
-    const r = await pwBridge.call('get', { keys: ['pwAccounts', 'pwDetect'] });
+    const r = await pwBridge.call('get', { keys: ['pwAccounts', 'pwEverywhere', 'pwSnooze'] });
     if (!r.ok) {
       pwBridgeOk = false;
     } else {
       pwBridgeOk = true;
       pwAccounts = Array.isArray(r.data.pwAccounts) ? r.data.pwAccounts : [];
-      pwDetect = r.data.pwDetect || { enabled: false };
+      pwDetect = r.data.pwEverywhere || { enabled: false };
+      pwSnooze = r.data.pwSnooze || {};
     }
     renderPasswords();
     renderPwHubTile();
@@ -3996,6 +4258,52 @@
     renderPwDetect();
   }
 
+  // Standard accounts the team shares. Picking one fills in the form; the user can still change anything.
+  // window: 'before' = can only be changed before it expires, 'after' = only once it has expired, 'any' = any time
+  // learn: the real expiry period isn't known, so it's set to Unknown and worked out from the user's resets
+  const PW_PRESETS = [
+    {
+      id: 'nzp', name: 'NZP', window: 'after', expiryDays: null, learn: true,
+      resetUrl: 'https://rds_acp.atosb2b.com/RDWeb/Pages/en-US/login.aspx?ReturnUrl=/RDWeb/Pages/en-US/Default.aspx',
+      instructions: 'This can only be reset once the password has expired.\n1. Open the reset page link (the RDWeb login page) and try to log in.\n2. Once the password has expired, the login shows an error with a link to change your password: click it.\n3. Enter your old password and choose a new one.'
+    },
+    {
+      id: 'b2b', name: 'B2B', window: 'after', expiryDays: null, learn: true,
+      resetUrl: 'https://rds.worldlineb2b.com/RDWeb/Pages/en-US/login.aspx',
+      instructions: 'This can only be reset once the password has expired.\n1. Open the reset page link (the RDWeb login page) and try to log in.\n2. Once the password has expired, the login shows an error with a link to change your password: click it.\n3. Enter your old password and choose a new one.'
+    },
+    {
+      id: 'das', name: 'UK Support Portal (Atos DAS ID)', window: 'before', expiryDays: null, learn: true,
+      resetUrl: 'https://idm.das.myatos.net/SelfService/showMyUserData.do',
+      instructions: 'This must be changed BEFORE the password expires.\n1. Open the reset page link (DAS Self Service, My User Data).\n2. Open the Self Service drop-down and choose Change password.\n3. Enter your current password and choose a new one.'
+    },
+    {
+      id: 'iris', name: 'IRIS', window: 'before', expiryDays: 90,
+      resetUrl: '',
+      instructions: 'This must be changed BEFORE the password expires (every 90 days).\n1. Log on to the IRIS server.\n2. Use the "Reset my password" link on the desktop.\n3. Enter your current password and choose a new one.\n4. Come back here and click Password reset to record it.'
+    },
+    {
+      id: 'deldev', name: 'Del-Dev (Host 1)', window: 'any', expiryDays: null, learn: true,
+      resetUrl: 'http://del-dev-broker1.worldlinedev.meshcore.uk.internal/RDWeb/Pages/en-US/Default.aspx',
+      instructions: 'This can be changed at any time, even after the password has expired.\n1. Open the reset page link (Del-Dev RDWeb).\n2. Click the password reset link.\n3. Enter your old password and choose a new one.'
+    },
+    {
+      id: 'idm', name: 'IDM (Google Cloud)', window: 'any', expiryDays: null, learn: true,
+      resetUrl: 'https://idp-fm.worldline-solutions.com/auth/realms/WORLDLINE-INTERNAL/login-actions/reset-credentials?client_id=google.com%2Fa%2Fworldline.com',
+      instructions: 'Uses a "forgot password" email, so it should work even after the password has expired (it doesn\'t ask for the old password).\n1. Open the reset page link.\n2. Enter your username and submit.\n3. Open the email you receive and follow its link to set a new password.\nIf the page says it has expired, open the reset page link again.'
+    },
+    {
+      id: 'dws', name: 'DWS (Magellan Microsoft account)', window: 'before', expiryDays: null, learn: true,
+      resetUrl: 'https://mysignins.microsoft.com/security-info/password/change',
+      instructions: 'Change it BEFORE the password expires.\n1. Open the reset page link (My Sign-Ins, Change password) and sign in.\n2. Enter your current password and choose a new one.\nHow often it expires depends on Magellan\'s Microsoft 365 policy. Once it has expired, Microsoft usually asks you to set a new password at your next sign-in.'
+    }
+  ];
+  const PW_WINDOWS = {
+    before: { short: 'Change before it expires', long: 'Can only be changed before it expires' },
+    after: { short: 'Change once expired', long: 'Can only be changed once it has expired' },
+    any: { short: 'Change any time', long: 'Can be changed at any time, even after it expires' }
+  };
+
   const pwFmtDate = (d) => (d ? d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '');
   function pwParseDate(iso) {
     if (!iso) return null;
@@ -4014,20 +4322,37 @@
     const n = info.daysLeft;
     if (info.status === 'unknown') return { cls: 'sn-due-soon', text: 'Last change date not set' };
     if (info.status === 'none') return { cls: 'sn-due-none', text: 'Doesn\'t expire' };
+    if (info.status === 'learning') return { cls: 'sn-pw-learning', text: 'Expiry period unknown' };
     if (info.status === 'overdue') return { cls: 'sn-due-overdue', text: `Expired ${-n} day${n === -1 ? '' : 's'} ago` };
     if (info.status === 'today') return { cls: 'sn-due-overdue', text: 'Expires today' };
     if (info.status === 'soon') return { cls: 'sn-pw-soon', text: `Expires in ${n} day${n === 1 ? '' : 's'}` };
-    return { cls: 'sn-due-later', text: `Expires in ${n} days` };
+    return { cls: 'sn-due-later', text: `Expires in ${n} day${n === 1 ? '' : 's'}` };
   }
 
-  const pwNeedsAttention = (a) => ['overdue', 'today', 'soon', 'unknown'].includes(pwDueInfo(a).status);
+  // What to do now, given the status and when the account can be changed
+  function pwAdvice(acc, info) {
+    const w = pwWindowOf(acc);
+    if (info.status === 'learning') return { tone: 'info', text: 'Expiry period unknown. When you next record a reset, the time since the last one becomes its expiry period.' };
+    if (!info.warn) return null;
+    const expired = info.status === 'overdue';
+    if (w === 'after') return { tone: 'act', text: info.status === 'today' ? 'It expires today, and can be reset once it has expired.' : 'It has expired, so it can be reset now.' };
+    if (w === 'before') {
+      if (expired) return { tone: 'bad', text: 'It can only be changed before it expires, so the self-service change will no longer work. You may need it reset for you.' };
+      if (info.status === 'today') return { tone: 'bad', text: 'Change it today: it can\'t be changed once it has expired.' };
+      return { tone: 'bad', text: 'Change it before it expires: it can\'t be changed afterwards.' };
+    }
+    return { tone: 'act', text: expired ? 'It has expired, but it can still be changed.' : 'It can be changed now, and still can after it expires.' };
+  }
+
+  const pwNeedsAttention = (a) => { const i = pwDueInfo(a); return i.warn || i.status === 'unknown' || i.status === 'learning'; };
+  const pwWarnings = () => pwSorted(pwAccounts.filter((a) => pwDueInfo(a).warn));
 
   function pwSorted(list) {
-    const rank = { overdue: 0, today: 0, soon: 1, unknown: 2, ok: 3, none: 4 };
+    const rank = (i) => (i.warn ? (i.level === 'urgent' ? 0 : 1) : (i.status === 'unknown' || i.status === 'learning') ? 2 : i.status === 'ok' ? 3 : 4);
     return list.slice().sort((x, y) => {
       const a = pwDueInfo(x);
       const b = pwDueInfo(y);
-      return (rank[a.status] - rank[b.status]) || ((a.daysLeft ?? 1e9) - (b.daysLeft ?? 1e9)) || String(x.name).localeCompare(String(y.name));
+      return (rank(a) - rank(b)) || ((a.daysLeft ?? 1e9) - (b.daysLeft ?? 1e9)) || String(x.name).localeCompare(String(y.name));
     });
   }
 
@@ -4044,14 +4369,12 @@
       return;
     }
     const enabled = !!(pwStatus ? pwStatus.enabled && pwStatus.access : pwDetect.enabled);
-    const spotted = pwAccounts.filter((a) => a.resetUrl && a.detect !== 'off');
-    const hosts = [...new Set(spotted.map((a) => pwHost(a.resetUrl)).filter(Boolean))];
     if (enabled) {
       el.className = 'sn-pw-detect is-on';
       el.innerHTML = `
         <div class="sn-pw-detect-text">
-          <strong>✓ Reset page detection is on.</strong>
-          ${hosts.length ? `Opening a reset page on ${hosts.map((h) => `<span class="sn-pill sn-pill-ref">${escapeHtml(h)}</span>`).join(' ')} shows a bar asking if you reset that account's password; Yes records today's date.` : 'Add a reset page link to an account to have its reset page spotted.'}
+          <strong>✓ Reminders show on every website.</strong>
+          When a password is due, the reminder bar appears at the top of every page you visit, not just ServiceNow.
         </div>
         <button class="sn-link-icon-btn" id="sn-pw-detect-off">Turn off</button>`;
       return;
@@ -4060,10 +4383,9 @@
       el.className = 'sn-pw-detect is-warn';
       el.innerHTML = `
         <div class="sn-pw-detect-text">
-          <strong>Reset page detection needs an updated updater.</strong>
-          Turning it on uses two extension files that your copy of Update Extension.bat doesn't download yet.
+          <strong>Reminders on every website need an updated updater.</strong>
+          The reminder bar already shows on ServiceNow pages. Showing it on every website uses two extension files that your copy of Update Extension.bat doesn't download yet.
           Download the new updater, save it in your SNOW Simplifier folder in place of the old one, run it, then reload the extension and refresh this page.
-          The new updater keeps itself up to date from now on.
         </div>
         <button class="sn-btn sn-btn-primary" id="sn-pw-get-updater" style="margin-top: 0;">⬇ Download the new updater</button>`;
       return;
@@ -4071,11 +4393,11 @@
     el.className = 'sn-pw-detect';
     el.innerHTML = `
       <div class="sn-pw-detect-text">
-        <strong>Reset page detection is off.</strong>
-        When it's on, opening one of your accounts' reset pages shows a bar asking if you reset its password, and a Yes updates the date for you.
-        Turning it on asks Edge to let the extension run on all websites; it only checks each page's address against your reset links.
+        <strong>Reminders show on ServiceNow pages.</strong>
+        When a password is due, a bar at the top of WLUK and Atos pages lists it, with <em>I've reset the password</em> and <em>Remind me later</em> (6 hours).
+        Turn this on to show the bar on every website. Edge will ask to let the extension run on all websites.
       </div>
-      <button class="sn-btn sn-btn-primary" id="sn-pw-detect-on" style="margin-top: 0;">Turn on</button>`;
+      <button class="sn-btn sn-btn-primary" id="sn-pw-detect-on" style="margin-top: 0;">Show on every website</button>`;
   }
 
   function renderPasswords() {
@@ -4085,7 +4407,7 @@
     if (!listEl) return;
     const attention = pwAccounts.filter(pwNeedsAttention).length;
     if (filterEl) {
-      filterEl.innerHTML = [['all', `All (${pwAccounts.length})`], ['attention', `Due soon or expired (${attention})`]]
+      filterEl.innerHTML = [['all', `All (${pwAccounts.length})`], ['attention', `Needs attention (${attention})`]]
         .map(([k, label]) => `<button class="sn-cat-pill ${pwFilter === k ? 'active' : ''}" data-pw-filter="${k}">${label}</button>`).join('');
     }
     if (pwBridgeOk === null) { listEl.innerHTML = '<div class="sn-empty-box">Loading…</div>'; return; }
@@ -4093,7 +4415,7 @@
     const items = pwSorted(pwAccounts).filter((a) => {
       if (pwFilter === 'attention' && !pwNeedsAttention(a)) return false;
       if (!search) return true;
-      return [a.name, a.system, a.username, a.resetUrl, a.instructions].join(' ').toLowerCase().includes(search);
+      return [a.name, a.username, a.resetUrl, a.instructions].join(' ').toLowerCase().includes(search);
     });
     if (!items.length) {
       listEl.innerHTML = `<div class="sn-empty-box">${pwAccounts.length === 0
@@ -4105,27 +4427,31 @@
       const info = pwDueInfo(a);
       const pill = pwStatusPill(info);
       const hist = (a.history || []).slice(0, 4);
+      const advice = pwAdvice(a, info);
+      const winKey = pwWindowOf(a);
+      const win = PW_WINDOWS[winKey];
       return `
-        <div class="sn-bug-card sn-pw-card sn-pw-card-${info.status}">
+        <div class="sn-bug-card sn-pw-card sn-pw-card-${info.warn ? info.level : info.status}">
           <div class="sn-bug-top">
             <span class="sn-bug-title">🔑 ${escapeHtml(a.name)}</span>
             <span class="sn-pill ${pill.cls}">${escapeHtml(pill.text)}</span>
-            ${a.system ? `<span class="sn-pill sn-pill-ref">${escapeHtml(a.system)}</span>` : ''}
             ${a.username ? `<span class="sn-pill sn-pill-count" title="Username">👤 ${escapeHtml(a.username)}</span>` : ''}
+            <span class="sn-pill sn-pw-window sn-pw-window-${winKey}" title="${escapeHtml(win.long)}">${escapeHtml(win.short)}</span>
           </div>
+          ${advice ? `<div class="sn-pw-advice sn-pw-advice-${advice.tone}">${escapeHtml(advice.text)}${info.warn && pwSnooze[a.id] > Date.now() ? ` <span class="sn-pw-muted">Reminder muted until ${escapeHtml(new Date(pwSnooze[a.id]).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }))}</span>` : ''}</div>` : ''}
           <div class="sn-pw-dates">
             <span>Last changed <strong>${a.lastChanged ? escapeHtml(pwFmtDate(pwParseDate(a.lastChanged))) : 'not set'}</strong>${a.lastChanged ? ` (${escapeHtml(pwDaysAgo(a.lastChanged))})` : ''}</span>
-            ${info.due ? `<span>Next change due <strong>${escapeHtml(pwFmtDate(info.due))}</strong> · every ${escapeHtml(a.expiryDays)} days</span>` : ''}
+            ${info.due ? `<span>Next change due <strong>${escapeHtml(pwFmtDate(info.due))}</strong> · every ${escapeHtml(a.expiryDays)} days${pwIsLearning(a) ? ` <span class="sn-pw-learned" title="Worked out from the time between your resets, and kept up to date. Edit the account to set your own value.">(worked out from ${(a.learnedGaps || []).length} reset${(a.learnedGaps || []).length === 1 ? '' : 's'})</span>` : ''}</span>` : ''}
           </div>
           ${a.resetUrl ? `<div class="sn-pw-reset">
             <a class="sn-pw-reset-link" href="${escapeHtml(a.resetUrl)}" target="_blank" rel="noopener noreferrer">Open reset page ↗</a>
-            <span class="sn-muted">${escapeHtml(pwHost(a.resetUrl))}${a.detect === 'off' ? ' · not spotted' : a.detect === 'page' ? ' · spotted on that page' : ' · spotted anywhere on the site'}</span>
+            <span class="sn-muted">${escapeHtml(pwHost(a.resetUrl))}</span>
           </div>` : ''}
           ${a.instructions ? `<details class="sn-pw-steps"${!a.resetUrl ? ' open' : ''}><summary>How to reset it</summary><div class="sn-pw-steps-body">${escapeHtml(a.instructions)}</div></details>` : ''}
           <div class="sn-bug-footer">
             <span class="sn-muted">${hist.length ? `Changed: ${hist.map((h) => `${escapeHtml(pwFmtDate(pwParseDate(h.date)))}${h.how === 'detected' ? ' (spotted)' : ''}`).join(', ')}` : 'No changes recorded yet'}</span>
             <div class="sn-link-actions">
-              <button class="sn-link-icon-btn sn-pw-done-btn" data-pw-action="changed" data-id="${escapeHtml(a.id)}" title="Record today as the date it was changed">✓ Changed today</button>
+              <button class="sn-link-icon-btn sn-pw-done-btn" data-pw-action="reset" data-id="${escapeHtml(a.id)}" title="Record a password change for this account">🔑 Password reset</button>
               <button class="sn-link-icon-btn" data-pw-action="edit" data-id="${escapeHtml(a.id)}">Edit</button>
               <button class="sn-link-icon-btn danger" data-pw-action="delete" data-id="${escapeHtml(a.id)}">Delete</button>
             </div>
@@ -4134,49 +4460,117 @@
     }).join('');
   }
 
+  // Hub tile: warnings in red text; a red border when one that can only be changed before expiry is due
   function renderPwHubTile() {
     const badge = document.getElementById('sn-hub-pw-count');
     const preview = document.getElementById('sn-hub-pw-preview');
+    const card = document.getElementById('sn-go-passwords');
     if (!badge || !preview) return;
     if (pwBridgeOk === false) { badge.innerText = '!'; badge.style.background = '#334155'; return; }
-    const infos = pwAccounts.map((a) => ({ a, info: pwDueInfo(a) }));
-    const overdue = infos.filter((x) => x.info.status === 'overdue' || x.info.status === 'today').length;
-    const soon = infos.filter((x) => x.info.status === 'soon').length;
-    badge.innerText = overdue ? `${overdue} Expired` : soon ? `${soon} Due soon` : `${pwAccounts.length} Tracked`;
-    badge.style.background = overdue ? '#dc2626' : soon ? '#b45309' : '#334155';
-    const next = pwSorted(pwAccounts).find((a) => pwDueInfo(a).due);
+    const warnings = pwWarnings();
+    const urgent = warnings.some((a) => pwDueInfo(a).level === 'urgent');
+    if (card) card.classList.toggle('sn-pw-tile-urgent', urgent);
+    badge.innerText = warnings.length ? `${warnings.length} Due` : `${pwAccounts.length}`; // short, so the title never wraps
+    badge.title = warnings.length ? `${warnings.length} password${warnings.length === 1 ? '' : 's'} due for a change` : `${pwAccounts.length} account${pwAccounts.length === 1 ? '' : 's'} tracked`;
+    badge.style.background = warnings.length ? '#dc2626' : '#334155';
     if (!pwAccounts.length) {
       preview.innerHTML = '<p class="sn-hub-tool-desc">Track when your account passwords were last changed and when they expire. No passwords are stored.</p>';
       return;
     }
+    const unknown = pwAccounts.filter((a) => pwDueInfo(a).status === 'learning');
+    const unknownLine = unknown.length ? `<div class="sn-pw-tile-unknown" title="Expiry unknown (worked out when you next record a reset): ${escapeHtml(unknown.map((a) => a.name).join(', '))}">Expiry unknown (${unknown.length}): ${unknown.map((a) => escapeHtml(a.name)).join(', ')}</div>` : '';
+    if (warnings.length) {
+      const shown = warnings.slice(0, 2); // the tile stays the same size: two rows, then a summary line
+      preview.innerHTML = `
+        <div class="sn-tile-label">Due · click one to reset it</div>
+        ${shown.map((a) => {
+          const info = pwDueInfo(a);
+          return `<button class="sn-pw-tile-warn sn-pw-tile-warn-${info.level}" data-pw-open="${escapeHtml(a.id)}" title="${escapeHtml(PW_WINDOWS[pwWindowOf(a)].long)}">
+            <span class="sn-pw-tile-warn-name">${info.level === 'urgent' ? '⚠ ' : ''}${escapeHtml(a.name)}</span>
+            <span class="sn-pw-tile-warn-when">${escapeHtml(pwStatusPill(info).text)}</span>
+          </button>`;
+        }).join('')}
+        ${(warnings.length > shown.length || unknown.length) ? `<div class="sn-tile-more sn-pw-tile-summary">${[warnings.length > shown.length ? `+${warnings.length - shown.length} more due` : '', unknown.length ? `${unknown.length} with expiry unknown` : ''].filter(Boolean).join(' · ')}</div>` : ''}`;
+      return;
+    }
+    const next = pwSorted(pwAccounts).find((a) => pwDueInfo(a).due);
     if (!next) {
-      preview.innerHTML = `<p class="sn-hub-tool-desc">${pwAccounts.length} account${pwAccounts.length === 1 ? '' : 's'} tracked. None has an expiry period set.</p>`;
+      preview.innerHTML = `<p class="sn-hub-tool-desc">${pwAccounts.length} account${pwAccounts.length === 1 ? '' : 's'} tracked. None has a known expiry period yet.</p>${unknownLine}`;
       return;
     }
     const info = pwDueInfo(next);
-    const pill = pwStatusPill(info);
     preview.innerHTML = `
-      <div class="sn-tile-label">Next to expire${overdue ? ` · <span class="sn-tile-alert">${overdue} expired</span>` : ''}</div>
+      <div class="sn-tile-label">Next to expire</div>
       <div class="sn-tile-title">${escapeHtml(next.name)}</div>
-      <div class="sn-tile-meta"><span class="sn-pill ${pill.cls}">${escapeHtml(pill.text)}</span><span class="sn-pill sn-pill-ticket">${escapeHtml(pwFmtDate(info.due))}</span></div>`;
+      <div class="sn-tile-meta"><span class="sn-pill sn-due-later">${escapeHtml(pwStatusPill(info).text)}</span><span class="sn-pill sn-pill-ticket">${escapeHtml(pwFmtDate(info.due))}</span></div>${unknown.length ? `<div class="sn-tile-more sn-pw-tile-summary">${unknown.length} with expiry unknown</div>` : ''}`;
   }
 
-  // Once a day per account: a toast (and a desktop notification if alerts are allowed) when it's due soon or expired
-  function checkPwReminders() {
-    if (!pwBridgeOk) return;
+  // ----- the reset window: link, steps, date and a "Password reset" button -----
+  function closePwResetModal() { document.getElementById('sn-pw-modal')?.remove(); }
+
+  function openPwResetModal(id, opts) {
+    const acc = pwAccounts.find((a) => a.id === id);
+    if (!acc) return;
+    closePwResetModal();
+    const info = pwDueInfo(acc);
+    const pill = pwStatusPill(info);
+    const advice = pwAdvice(acc, info);
     const today = pwToday();
-    let reminded = loadStoredJson('sn_helper_pw_reminded', {});
-    if (!reminded || typeof reminded !== 'object') reminded = {};
-    const due = pwAccounts.filter((a) => ['overdue', 'today', 'soon'].includes(pwDueInfo(a).status) && reminded[a.id] !== today);
-    if (!due.length) return;
-    due.forEach((a) => { reminded[a.id] = today; });
-    localStorage.setItem('sn_helper_pw_reminded', JSON.stringify(reminded));
-    const lines = due.map((a) => `${a.name}: ${pwStatusPill(pwDueInfo(a)).text.toLowerCase()}`);
-    const title = due.length === 1 ? '🔑 Password due for a change' : `🔑 ${due.length} passwords due for a change`;
-    showSimpleToast(title, lines.join(' • '), '#f59e0b', { label: 'Open Password Expiry →', onClick: () => { document.getElementById('sn-helper-overlay')?.classList.remove('sn-hidden'); switchView('passwords'); } });
-    try {
-      if ('Notification' in window && Notification.permission === 'granted') new Notification(title.replace('🔑 ', ''), { body: lines.join('\n') });
-    } catch (e) { /* ignore */ }
+    const wrap = document.createElement('div');
+    wrap.id = 'sn-pw-modal';
+    wrap.className = 'sn-pw-modal-backdrop';
+    wrap.innerHTML = `
+      <div class="sn-pw-modal sn-pw-modal-${info.warn ? info.level : 'ok'}" role="dialog" aria-label="Reset ${escapeHtml(acc.name)}">
+        <div class="sn-pw-modal-head">
+          <span class="sn-pw-modal-title">🔑 ${escapeHtml(acc.name)}</span>
+          <button class="sn-toast-close" data-pw-modal="close" title="Close">&times;</button>
+        </div>
+        <div class="sn-pw-modal-meta">
+          <span class="sn-pill ${pill.cls}">${escapeHtml(pill.text)}</span>
+          <span class="sn-pill sn-pw-window sn-pw-window-${pwWindowOf(acc)}">${escapeHtml(PW_WINDOWS[pwWindowOf(acc)].short)}</span>
+          ${acc.username ? `<span class="sn-pill sn-pill-count">👤 ${escapeHtml(acc.username)}</span>` : ''}
+        </div>
+        ${advice ? `<div class="sn-pw-advice sn-pw-advice-${advice.tone}">${escapeHtml(advice.text)}</div>` : ''}
+        <div class="sn-pw-modal-section">
+          <div class="sn-pw-modal-label">Where to change it</div>
+          ${acc.resetUrl
+            ? `<a class="sn-pw-reset-link" href="${escapeHtml(acc.resetUrl)}" target="_blank" rel="noopener noreferrer">Open the reset page ↗</a>
+               <div class="sn-pw-modal-url">${escapeHtml(acc.resetUrl)}</div>`
+            : '<div class="sn-muted">There\'s no web page for this one: follow the steps below.</div>'}
+        </div>
+        <div class="sn-pw-modal-section">
+          <div class="sn-pw-modal-label">How to change it</div>
+          ${acc.instructions ? `<div class="sn-pw-steps-body">${escapeHtml(acc.instructions)}</div>` : '<div class="sn-muted">No steps saved. Add some with Edit on Password Expiry.</div>'}
+        </div>
+        <label class="sn-form-field sn-pw-modal-date">
+          <span>Date the password was changed</span>
+          <input type="date" id="sn-pw-modal-date" class="sn-links-input" value="${today}" max="${today}" />
+        </label>
+        <div class="sn-form-actions">
+          <button class="sn-link-icon-btn" data-pw-modal="close" style="padding: 8px 14px; font-size: 12px;">Close</button>
+          <button class="sn-btn sn-btn-primary" id="sn-pw-modal-save" style="margin-top: 0; padding: 9px 20px;">Password reset</button>
+        </div>
+      </div>`;
+    document.body.appendChild(wrap);
+    wrap.addEventListener('click', async (e) => {
+      if (e.target === wrap || e.target.closest('[data-pw-modal="close"]')) { closePwResetModal(); return; }
+      if (e.target.closest('#sn-pw-modal-save')) {
+        const date = document.getElementById('sn-pw-modal-date').value;
+        if (!date || date > pwToday()) { showSimpleToast('🔑 Check the date', 'Pick the date you changed the password (today or earlier).', '#ef4444'); return; }
+        let learned = null;
+        const ok = await savePwAccounts((list) => {
+          const a = list.find((x) => x.id === id);
+          if (!a) return;
+          learned = pwRecordReset(a, date, 'manual');
+        });
+        if (!ok) return;
+        closePwResetModal();
+        const nowInfo = pwDueInfo(pwAccounts.find((a) => a.id === id) || acc);
+        showSimpleToast('🔑 Password reset recorded', `${acc.name}: changed ${pwFmtDate(pwParseDate(date))}${learned ? `. Expiry period worked out as ${learned} days` : ''}${nowInfo.due ? `, next due ${pwFmtDate(nowInfo.due)}` : ''}.`, '#22c55e');
+      }
+    });
+    wrap.addEventListener('keydown', (e) => { if (e.key === 'Escape') closePwResetModal(); });
+    document.getElementById('sn-pw-modal-save').focus();
   }
 
   // The latest Update Extension.bat from GitHub, saved as a download (falls back to its GitHub page)
@@ -4208,27 +4602,69 @@
     const listEl = document.getElementById('sn-pw-list');
     const f = {
       name: document.getElementById('sn-pw-name'),
-      system: document.getElementById('sn-pw-system'),
       username: document.getElementById('sn-pw-username'),
       last: document.getElementById('sn-pw-last'),
       expiry: document.getElementById('sn-pw-expiry'),
-      warn: document.getElementById('sn-pw-warn'),
       url: document.getElementById('sn-pw-url'),
-      detect: document.getElementById('sn-pw-detect-mode'),
-      steps: document.getElementById('sn-pw-steps')
+      win: document.getElementById('sn-pw-window'),
+      steps: document.getElementById('sn-pw-steps'),
+      preset: document.getElementById('sn-pw-preset'),
+      unknown: document.getElementById('sn-pw-expiry-unknown'),
+      expiryHint: document.getElementById('sn-pw-expiry-hint')
     };
+    // Unknown ticked: the number box shows the worked-out period (if any) and can't be typed in
+    let editingLearned = null; // the period worked out so far for the account being edited
+    const setUnknown = (on, learnedDays) => {
+      f.unknown.checked = on;
+      f.expiry.disabled = on;
+      f.expiry.value = on ? (learnedDays || '') : (f.expiry.value || '');
+      f.expiry.placeholder = on ? 'Not known yet' : 'Blank = never';
+      f.expiryHint.innerText = on
+        ? (learnedDays ? `Worked out from your resets so far; keeps adjusting. Untick to set your own.` : 'Worked out when you next record a reset, then kept up to date.')
+        : '';
+    };
+    f.unknown.addEventListener('change', () => {
+      if (f.unknown.checked) setUnknown(true, editingLearned);
+      else { f.expiry.value = editingLearned || ''; setUnknown(false, null); f.expiry.focus(); }
+    });
+    const presetRow = document.getElementById('sn-pw-preset-row');
+    const presetHint = document.getElementById('sn-pw-preset-hint');
+    const defaultPresetHint = presetHint.innerText;
+    const fillPresetOptions = () => {
+      const have = new Set(pwAccounts.map((a) => a.preset).filter(Boolean));
+      f.preset.innerHTML = '<option value="">Custom account (fill in yourself)</option>' + PW_PRESETS
+        .map((p) => `<option value="${p.id}">${escapeHtml(p.name)}${have.has(p.id) ? ' (already in your list)' : ''}</option>`).join('');
+    };
+    const applyPreset = (id) => {
+      const p = PW_PRESETS.find((x) => x.id === id);
+      if (!p) { presetHint.innerText = defaultPresetHint; return; }
+      f.name.value = p.name;
+      f.url.value = p.resetUrl;
+      f.win.value = p.window;
+      f.steps.value = p.instructions;
+      setUnknown(!!p.learn, null);
+      if (!p.learn) f.expiry.value = p.expiryDays || '';
+      presetHint.innerText = `${PW_WINDOWS[p.window].long}. ${p.learn ? 'Its expiry period isn\'t known, so it\'s set to Unknown and will be worked out from your resets.' : `Expires every ${p.expiryDays} days.`} Add your username and the date you last changed it, then save.`;
+      f.username.focus();
+    };
+    f.preset.addEventListener('change', () => applyPreset(f.preset.value));
+
     const openForm = (acc) => {
       pwEditingId = acc ? acc.id : null;
       heading.innerText = acc ? `🔑 Edit ${acc.name}` : '🔑 Add account';
       f.name.value = acc ? acc.name || '' : '';
-      f.system.value = acc ? acc.system || '' : '';
       f.username.value = acc ? acc.username || '' : '';
       f.last.value = acc ? acc.lastChanged || '' : pwToday();
-      f.expiry.value = acc ? (acc.expiryDays || '') : '90';
-      f.warn.value = acc ? (acc.warnDays ?? 14) : '14';
+      f.expiry.value = acc ? (acc.expiryDays || '') : '';
+      editingLearned = acc && pwIsLearning(acc) ? acc.expiryDays || null : null;
+      setUnknown(acc ? pwIsLearning(acc) : true, editingLearned);
       f.url.value = acc ? acc.resetUrl || '' : '';
-      f.detect.value = acc ? acc.detect || 'site' : 'site';
+      f.win.value = acc ? pwWindowOf(acc) : 'before';
       f.steps.value = acc ? acc.instructions || '' : '';
+      fillPresetOptions();
+      f.preset.value = acc ? acc.preset || '' : '';
+      presetRow.classList.toggle('sn-hidden', !!acc);
+      presetHint.innerText = defaultPresetHint;
       formCard.classList.remove('sn-hidden');
       f.name.focus();
     };
@@ -4239,30 +4675,41 @@
     });
     document.getElementById('sn-pw-cancel-btn').addEventListener('click', closeForm);
     document.getElementById('sn-pw-save-btn').addEventListener('click', async () => {
+      const editing = pwEditingId;
       const name = f.name.value.trim();
       if (!name) { f.name.focus(); showSimpleToast('🔑 Name needed', 'Give the account a name.', '#ef4444'); return; }
       const url = f.url.value.trim();
       if (url && !/^https?:\/\//i.test(url)) { f.url.focus(); showSimpleToast('🔑 Check the link', 'The reset page link should start with https:// (or http://).', '#ef4444'); return; }
       const expiry = parseInt(f.expiry.value, 10);
-      const warn = parseInt(f.warn.value, 10);
+      const learn = f.unknown.checked;
       const values = {
-        name, system: f.system.value.trim(), username: f.username.value.trim(), lastChanged: f.last.value || '',
-        expiryDays: expiry > 0 ? expiry : null, warnDays: warn >= 0 ? warn : 14, resetUrl: url, detect: f.detect.value, instructions: f.steps.value.trim(), updatedAt: Date.now()
+        name, username: f.username.value.trim(), lastChanged: f.last.value || '', expiryDays: learn ? null : (expiry > 0 ? expiry : null),
+        resetUrl: url, resetWindow: f.win.value || 'before', instructions: f.steps.value.trim(), updatedAt: Date.now()
       };
-      const editing = pwEditingId;
+      if (!editing && f.preset.value) values.preset = f.preset.value;
       const ok = await savePwAccounts((list) => {
         const existing = editing && list.find((a) => a.id === editing);
         if (existing) {
           if (values.lastChanged && values.lastChanged !== existing.lastChanged) existing.history = [{ date: values.lastChanged, how: 'edited' }, ...(existing.history || [])].slice(0, 20);
+          ['system', 'warnDays', 'detect', 'detectUrl', 'expiryUnknown'].forEach((k) => { delete existing[k]; }); // retired settings
+          const wasLearning = pwIsLearning(existing);
           Object.assign(existing, values);
+          if (learn) {
+            existing.expiryMode = 'learn';
+            if (wasLearning) existing.expiryDays = editingLearned || null; // keep what's been worked out
+            else existing.learnedGaps = [];
+          } else {
+            delete existing.expiryMode; // the user's own value: stop adjusting it
+            delete existing.learnedGaps;
+          }
         } else {
-          list.push(Object.assign({ id: `pw${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, createdAt: Date.now(), history: values.lastChanged ? [{ date: values.lastChanged, how: 'added' }] : [] }, values));
+          list.push(Object.assign({ id: `pw${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, createdAt: Date.now(), history: values.lastChanged ? [{ date: values.lastChanged, how: 'added' }] : [] }, values,
+            learn ? { expiryMode: 'learn', learnedGaps: [] } : {}));
         }
       });
       if (!ok) return;
       closeForm();
       showSimpleToast(editing ? '🔑 Account updated' : '🔑 Account added', name, '#22c55e');
-      if (url && values.detect !== 'off' && !pwDetect.enabled) setTimeout(() => showSimpleToast('🔑 Tip', 'Turn on reset page detection (top of the page) to have this reset page spotted when you visit it.', '#3b82f6'), 400);
     });
 
     document.getElementById('sn-pw-search').addEventListener('input', renderPasswords);
@@ -4286,18 +4733,15 @@
         await savePwAccounts((list) => { const i = list.findIndex((a) => a.id === id); if (i >= 0) list.splice(i, 1); });
         return;
       }
-      if (action === 'changed') {
-        const today = pwToday();
-        await savePwAccounts((list) => {
-          const a = list.find((x) => x.id === id);
-          if (!a) return;
-          a.lastChanged = today;
-          a.history = [{ date: today, how: 'manual' }, ...(a.history || [])].slice(0, 20);
-          a.updatedAt = Date.now();
-        });
-        const info = pwDueInfo(pwAccounts.find((a) => a.id === id) || acc);
-        showSimpleToast('🔑 Recorded', `${acc.name}: changed today${info.due ? `, next due ${pwFmtDate(info.due)}` : ''}.`, '#22c55e');
-      }
+      if (action === 'reset') openPwResetModal(id);
+    });
+
+    // Warnings on the hub tile open the reset window (without opening the page behind it)
+    document.getElementById('sn-hub-pw-preview').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-pw-open]');
+      if (!b) return;
+      e.stopPropagation();
+      openPwResetModal(b.getAttribute('data-pw-open'));
     });
 
     document.getElementById('sn-pw-detect').addEventListener('click', async (e) => {
@@ -4316,11 +4760,11 @@
         return;
       }
       if (e.target.closest('#sn-pw-detect-off')) {
-        if (!confirm('Turn off reset page detection? The extension\'s access to other websites will be removed.')) return;
+        if (!confirm('Stop showing reminders on other websites? They\'ll still show on ServiceNow pages, and the extension\'s access to other websites will be removed.')) return;
         await pwBridge.call('pw-disable');
         await loadPwData();
         await refreshPwStatus();
-        showSimpleToast('🔑 Detection off', 'Reset pages won\'t be spotted any more. Your accounts are unchanged.', '#64748b');
+        showSimpleToast('🔑 ServiceNow pages only', 'Password reminders will only show on WLUK and Atos pages now.', '#64748b');
       }
     });
 
@@ -4348,8 +4792,10 @@
         const ok = await savePwAccounts((list) => {
           data.accounts.forEach((inc) => {
             if (!inc || !inc.name) return;
-            const clean = { id: inc.id, name: String(inc.name), system: inc.system || '', username: inc.username || '', lastChanged: inc.lastChanged || '', expiryDays: inc.expiryDays || null,
-              warnDays: inc.warnDays ?? 14, resetUrl: inc.resetUrl || '', detect: inc.detect || 'site', instructions: inc.instructions || '', history: Array.isArray(inc.history) ? inc.history.slice(0, 20) : [], createdAt: inc.createdAt || Date.now(), updatedAt: inc.updatedAt || Date.now() };
+            const clean = { id: inc.id, name: String(inc.name), username: inc.username || '', lastChanged: inc.lastChanged || '', expiryDays: inc.expiryDays || null,
+              resetUrl: inc.resetUrl || '', instructions: inc.instructions || '',
+              resetWindow: ['before', 'after', 'any'].includes(inc.resetWindow) ? inc.resetWindow : 'before', preset: inc.preset || undefined,
+              expiryMode: inc.expiryMode === 'learn' ? 'learn' : undefined, learnedGaps: Array.isArray(inc.learnedGaps) ? inc.learnedGaps.filter((n) => Number(n) > 0).slice(-6) : undefined, history: Array.isArray(inc.history) ? inc.history.slice(0, 20) : [], createdAt: inc.createdAt || Date.now(), updatedAt: inc.updatedAt || Date.now() };
             const existing = list.find((a) => (clean.id && a.id === clean.id) || a.name.toLowerCase() === clean.name.toLowerCase());
             if (existing) {
               if ((clean.lastChanged || '') >= (existing.lastChanged || '')) { Object.assign(existing, clean, { id: existing.id }); updated++; }
@@ -5177,6 +5623,7 @@
     listEl.innerHTML = items.map(({ b, numbers }) => {
       const status = b.status || 'open';
       const openCount = numbers.filter((n) => !liveTicketStates[n]?.closed).length;
+      const otherSite = otherSiteBugTicketCount(b.id);
       return `
         <div class="sn-bug-card sn-bug-card-${escapeHtml(status)}">
           <div class="sn-bug-top">
@@ -5184,6 +5631,7 @@
             <span class="sn-pill sn-bug-status-${escapeHtml(status)}">${escapeHtml(BUG_STATUS_LABEL[status] || 'Open')}</span>
             ${b.reference ? `<span class="sn-pill sn-pill-ref">${escapeHtml(b.reference)}</span>` : ''}
             <span class="sn-pill sn-pill-count" title="${openCount} still open">${numbers.length} ticket${numbers.length === 1 ? '' : 's'}${numbers.length && openCount !== numbers.length ? ` · ${openCount} open` : ''}</span>
+            ${otherSite ? `<span class="sn-pill sn-pill-ref" title="Tickets linked to this bug on ${IS_ATOS ? 'WLUK' : 'Atos'} ServiceNow">+${otherSite} on ${IS_ATOS ? 'WLUK' : 'Atos'}</span>` : ''}
           </div>
           ${b.description ? `<p class="sn-bug-desc">${escapeHtml(b.description)}</p>` : ''}
           ${b.workaround ? `<div class="sn-bug-workaround"><span class="sn-bug-label">Workaround</span>${escapeHtml(b.workaround)}</div>` : ''}
@@ -5427,6 +5875,16 @@
     const checkExist = setInterval(() => {
       if (getAuthToken() && document.body) {
         clearInterval(checkExist);
+        startHub();
+      }
+    }, 1500);
+  }
+
+  // Shared notes/bugs/links first (briefly; the hub still opens if the extension can't be reached)
+  async function startHub() {
+    try { await pullSharedData(null, 2500); } catch (e) { /* carry on with this site's copy */ }
+    {
+      {
         buildUI();
         setupHubAutoScale();
         fetchTickets();
@@ -5445,11 +5903,11 @@
         checkTaskReminders();
         setInterval(checkTaskReminders, TASK_REMINDER_CHECK_MS);
         initPersonalDataCrossTabSync();
-        loadPwData().then(() => { checkPwReminders(); if (currentView === 'passwords') refreshPwStatus(); });
-        setInterval(checkPwReminders, 60 * 60 * 1000);
+        loadPwData().then(() => { if (currentView === 'passwords') refreshPwStatus(); });
+        setInterval(() => { renderPwHubTile(); if (currentView === 'passwords') renderPasswords(); }, 10 * 60 * 1000); // warnings start on new days
         setInterval(checkForExtensionUpdate, UPDATE_CHECK_INTERVAL_MS);
       }
-    }, 1500);
+    }
   }
 
   init();
