@@ -111,6 +111,17 @@
 }
 
 /* Fullscreen Custom UI Overlay */
+/* Always the extension's own dark look, whatever the browser or Windows theme: without this, drop-down lists,
+   tick boxes, date pickers and scrollbars follow a light theme while the text stays light, and become unreadable. */
+#sn-helper-overlay, #sn-helper-toggle, #sn-toast-container, #sn-preview-modal, #sn-notif-modal, #sn-pw-modal {
+  color-scheme: dark;
+}
+#sn-helper-overlay option, #sn-helper-overlay optgroup,
+#sn-preview-modal option, #sn-notif-modal option, #sn-pw-modal option {
+  background-color: #1e293b;
+  color: #f8fafc;
+}
+
 #sn-helper-overlay {
   position: fixed;
   top: 0;

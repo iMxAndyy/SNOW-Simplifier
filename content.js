@@ -1,24 +1,14 @@
 (function () {
-  // This one file plays four parts (kept in one file so the updater only needs content.js, styles.css and manifest.json):
-  //  1. the extension's background service worker (no page): turns the every-website reminder bar on/off
-  //  2. the ISOLATED-world copy on WLUK pages: publishes the real version for the hub, and lets the hub
-  //     reach the extension's storage (Password Expiry data is shared with the reset-page bar)
-  //  3. the ISOLATED-world password reminder bar: on WLUK/Atos pages always, and on every other site
-  //     once the user turns that on
-  //  4. the MAIN-world copy on WLUK pages: the Support Hub (everything after this block)
-  if (typeof document === 'undefined') {
-    snBackground();
-    return;
-  }
+  // This one file plays two parts on WLUK and Atos ServiceNow pages (the only sites the extension runs on):
+  //  1. the ISOLATED-world copy: publishes the real version for the hub, lets the hub reach the extension's
+  //     storage (Password Expiry data, shared personal data) and shows the password reminder bar
+  //  2. the MAIN-world copy: the Support Hub (everything after this block)
   try {
     if (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.getManifest === 'function') {
       if (window.top === window.self) {
-        const onServiceNow = location.hostname === 'wluk.service-now.com' || location.hostname === 'atosglobal.service-now.com';
-        if (onServiceNow) {
-          document.documentElement.setAttribute('data-sn-simplifier-version', chrome.runtime.getManifest().version);
-          snStorageBridge();
-        }
-        snWarningBar(onServiceNow);
+        document.documentElement.setAttribute('data-sn-simplifier-version', chrome.runtime.getManifest().version);
+        snStorageBridge();
+        snWarningBar();
       }
       return;
     }
@@ -26,7 +16,7 @@
 
   // =====================================================================
   // Password Expiry: shared helpers (used by the hub and by the reminder bar)
-  // Function declarations only: the reminder bar's copy of this file runs before any const below is reached.
+  // Function declarations only: the ISOLATED-world copy of this file (the reminder bar) returns before any const below is reached.
   // No passwords are ever stored: only account names, optional usernames, dates, links and steps.
   // =====================================================================
   function pwToday() {
@@ -92,79 +82,7 @@
     return { status, daysLeft, due, warn, level: warn ? (win === 'before' ? 'urgent' : 'normal') : null };
   }
 
-  // ----- 1. Background service worker -----
-  function snBackground() {
-    const BAR_ID = 'sn-pw-warning-bar';
-    const OLD_DETECTOR_ID = 'sn-pw-reset-detector'; // 1.2.0-1.2.2 reset detection (retired)
-    const ALL_SITES = ['<all_urls>'];
-    const hasAccess = async () => { try { return await chrome.permissions.contains({ origins: ALL_SITES }); } catch (e) { return false; } };
-    const isRegistered = async (id = BAR_ID) => { try { return (await chrome.scripting.getRegisteredContentScripts({ ids: [id] })).length > 0; } catch (e) { return false; } };
-    const accessPageExists = async () => { try { return (await fetch(chrome.runtime.getURL('password-access.html'))).ok; } catch (e) { return false; } };
-
-    // Keep the reminder-bar script registered on other sites exactly when the user turned that on and allowed access
-    async function sync() {
-      // Retire the old reset detection: its script goes, and so does its all-sites access unless the bar now uses it
-      const old = await chrome.storage.local.get(['pwDetect', 'pwEverywhere']);
-      if (await isRegistered(OLD_DETECTOR_ID)) { try { await chrome.scripting.unregisterContentScripts({ ids: [OLD_DETECTOR_ID] }); } catch (e) { /* gone */ } }
-      if (old.pwDetect) {
-        await chrome.storage.local.remove('pwDetect');
-        if (!(old.pwEverywhere && old.pwEverywhere.enabled)) { try { await chrome.permissions.remove({ origins: ALL_SITES }); } catch (e) { /* not granted */ } }
-      }
-      const { pwEverywhere } = await chrome.storage.local.get('pwEverywhere');
-      const access = await hasAccess();
-      const want = !!(pwEverywhere && pwEverywhere.enabled) && access;
-      const registered = await isRegistered();
-      if (want && !registered) {
-        await chrome.scripting.registerContentScripts([{
-          id: BAR_ID, matches: ['<all_urls>'], excludeMatches: ['https://wluk.service-now.com/*', 'https://atosglobal.service-now.com/*'],
-          js: ['content.js'], runAt: 'document_idle', persistAcrossSessions: true
-        }]);
-      }
-      if (!want && registered) await chrome.scripting.unregisterContentScripts({ ids: [BAR_ID] });
-      if (pwEverywhere && pwEverywhere.enabled && !access) await chrome.storage.local.set({ pwEverywhere: { enabled: false, at: Date.now(), reason: 'access-removed' } });
-      return want;
-    }
-
-    async function status() {
-      try { await sync(); } catch (e) { /* report what we can */ }
-      const { pwEverywhere } = await chrome.storage.local.get('pwEverywhere');
-      return { enabled: !!(pwEverywhere && pwEverywhere.enabled), access: await hasAccess(), registered: await isRegistered(), pageAvailable: await accessPageExists() };
-    }
-
-    chrome.runtime.onInstalled.addListener(() => { sync().catch(() => {}); });
-    chrome.runtime.onStartup.addListener(() => { sync().catch(() => {}); });
-    if (chrome.permissions && chrome.permissions.onRemoved) chrome.permissions.onRemoved.addListener(() => { sync().catch(() => {}); });
-
-    chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-      if (!msg || sender.id !== chrome.runtime.id) return undefined;
-      const run = (fn) => { fn().then(sendResponse, (e) => sendResponse({ ok: false, error: String((e && e.message) || e) })); return true; };
-      if (msg.type === 'pw-status') return run(status);
-      if (msg.type === 'pw-open-access') {
-        return run(async () => {
-          if (!(await accessPageExists())) return { ok: false, error: 'missing-page' };
-          await chrome.tabs.create({ url: chrome.runtime.getURL('password-access.html') });
-          return { ok: true };
-        });
-      }
-      if (msg.type === 'pw-enabled') {
-        return run(async () => {
-          await chrome.storage.local.set({ pwEverywhere: { enabled: true, at: Date.now() } });
-          return { ok: await sync() };
-        });
-      }
-      if (msg.type === 'pw-disable') {
-        return run(async () => {
-          await chrome.storage.local.set({ pwEverywhere: { enabled: false, at: Date.now() } });
-          await sync();
-          try { await chrome.permissions.remove({ origins: ALL_SITES }); } catch (e) { /* already gone */ }
-          return { ok: true };
-        });
-      }
-      return undefined;
-    });
-  }
-
-  // ----- 2. Storage bridge for the hub (ISOLATED world, WLUK and Atos pages) -----
+  // ----- Storage bridge for the hub (ISOLATED world) -----
   // Only Password Expiry keys ("pw…") and the shared personal data ("snShared_…") can be read or written through it.
   function snStorageBridge() {
     const allowed = (k) => typeof k === 'string' && /^(pw[A-Z]|snShared_)/.test(k);
@@ -182,8 +100,6 @@
             Object.keys(m.items || {}).filter(allowed).forEach((k) => { items[k] = m.items[k]; });
             await chrome.storage.local.set(items);
             reply({ ok: true });
-          } else if (m.op === 'pw-status' || m.op === 'pw-open-access' || m.op === 'pw-disable') {
-            reply({ ok: true, data: await chrome.runtime.sendMessage({ type: m.op }) });
           } else {
             reply({ ok: false, error: 'unknown-op' });
           }
@@ -199,9 +115,9 @@
     });
   }
 
-  // ----- 3. Password reminder bar (ISOLATED world: WLUK/Atos pages always; other sites once turned on) -----
+  // ----- Password reminder bar (ISOLATED world, top of every WLUK/Atos page) -----
   // Lists every account in its warning window. Per account: name (opens its reset window), "I've reset the password", "Remind me later" (6 hours).
-  function snWarningBar(onServiceNow) {
+  function snWarningBar() {
     const SNOOZE_MS = 6 * 3600000;
     let host = null;
     let root = null;
@@ -213,7 +129,7 @@
     const fmt = (d) => d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
 
     const css = `
-      * { box-sizing: border-box; font-family: 'Segoe UI', system-ui, sans-serif; }
+      * { box-sizing: border-box; font-family: 'Segoe UI', system-ui, sans-serif; color-scheme: dark; }
       .bar { position: fixed; top: 10px; left: 50%; transform: translateX(-50%); width: min(820px, calc(100vw - 20px)); max-height: 50vh; overflow-y: auto;
         background: #0f172a; color: #e2e8f0; border: 1px solid #334155; border-left: 5px solid #f59e0b; border-radius: 10px;
         box-shadow: 0 12px 32px rgba(0,0,0,.45); padding: 8px 12px; font-size: 13.5px; line-height: 1.35; }
@@ -271,13 +187,12 @@
     function remove() { if (host) { host.remove(); host = null; root = null; lastHtml = ''; } }
 
     async function load() {
-      try { return await chrome.storage.local.get(['pwAccounts', 'pwSnooze', 'pwEverywhere']); } catch (e) { return null; }
+      try { return await chrome.storage.local.get(['pwAccounts', 'pwSnooze']); } catch (e) { return null; }
     }
 
     async function check() {
       const data = await load();
       if (!data) { remove(); return; }
-      if (!onServiceNow && !(data.pwEverywhere && data.pwEverywhere.enabled)) { remove(); return; }
       const now = Date.now();
       const snooze = data.pwSnooze || {};
       const accounts = Array.isArray(data.pwAccounts) ? data.pwAccounts : [];
@@ -375,7 +290,7 @@
     setInterval(check, 60000); // snoozes ending, a new day
     try {
       chrome.storage.onChanged.addListener((changes, area) => {
-        if (area === 'local' && (changes.pwAccounts || changes.pwSnooze || changes.pwEverywhere)) check();
+        if (area === 'local' && (changes.pwAccounts || changes.pwSnooze)) check();
       });
     } catch (e) { /* extension reloaded */ }
   }
@@ -383,7 +298,7 @@
   if (window.top !== window.self) return;
 
   // Version & GitHub Auto-Check Config
-  const FALLBACK_VERSION = '1.2.5'; // Only used if the manifest version can't be read
+  const FALLBACK_VERSION = '1.3.0'; // Only used if the manifest version can't be read
   const GITHUB_API_MANIFEST_URL = 'https://api.github.com/repos/iMxAndyy/SNOW-Simplifier/contents/manifest.json?ref=main';
   const GITHUB_RAW_MANIFEST_URL = 'https://raw.githubusercontent.com/iMxAndyy/SNOW-Simplifier/main/manifest.json';
 
@@ -933,7 +848,7 @@
     }
     if (currentView === 'passwords') {
       renderPasswords();
-      loadPwData().then(() => refreshPwStatus());
+      loadPwData();
     }
   }
 
@@ -4183,12 +4098,10 @@
 
   // =====================================================================
   // Password Expiry page (MAIN world). Data lives in the extension's storage, reached through the
-  // ISOLATED-world bridge, so the reset-page bar on other sites can update it too.
+  // ISOLATED-world bridge, so the reminder bar can update it too.
   // =====================================================================
   let pwAccounts = [];
-  let pwDetect = { enabled: false }; // the "show the reminder bar on every website" setting (pwEverywhere)
   let pwSnooze = {};
-  let pwStatus = null; // { enabled, access, registered, pageAvailable } from the background
   let pwBridgeOk = null; // null = not tried yet
   let pwFilter = 'all';
   let pwEditingId = null;
@@ -4204,7 +4117,7 @@
         const keys = e.data.keys || [];
         const shared = keys.filter((k) => k.startsWith('snShared_'));
         if (shared.length) pullSharedData(shared);
-        if (keys.some((k) => k.startsWith('pw'))) loadPwData().then(() => { if (keys.includes('pwEverywhere')) refreshPwStatus(); });
+        if (keys.some((k) => k.startsWith('pw'))) loadPwData();
       }
     });
     function call(op, extra, timeoutMs = 6000) {
@@ -4219,20 +4132,19 @@
   })();
 
   async function loadPwData() {
-    const r = await pwBridge.call('get', { keys: ['pwAccounts', 'pwEverywhere', 'pwSnooze'] });
+    const r = await pwBridge.call('get', { keys: ['pwAccounts', 'pwSnooze'] });
     if (!r.ok) {
       pwBridgeOk = false;
     } else {
       pwBridgeOk = true;
       pwAccounts = Array.isArray(r.data.pwAccounts) ? r.data.pwAccounts : [];
-      pwDetect = r.data.pwEverywhere || { enabled: false };
       pwSnooze = r.data.pwSnooze || {};
     }
     renderPasswords();
     renderPwHubTile();
   }
 
-  // Read the latest list, change it, write it back (another tab or the reset-page bar may have changed it)
+  // Read the latest list, change it, write it back (another tab or the reminder bar may have changed it)
   async function savePwAccounts(mutate) {
     const r = await pwBridge.call('get', { keys: ['pwAccounts'] });
     if (!r.ok) {
@@ -4250,12 +4162,6 @@
     renderPasswords();
     renderPwHubTile();
     return true;
-  }
-
-  async function refreshPwStatus() {
-    const r = await pwBridge.call('pw-status');
-    pwStatus = r.ok && r.data && !r.data.error ? r.data : null;
-    renderPwDetect();
   }
 
   // Standard accounts the team shares. Picking one fills in the form; the user can still change anything.
@@ -4360,6 +4266,7 @@
     try { return new URL(url).hostname.replace(/^www\./, ''); } catch (e) { return ''; }
   }
 
+  // Info card at the top of Password Expiry (or a warning if the extension's storage can't be reached)
   function renderPwDetect() {
     const el = document.getElementById('sn-pw-detect');
     if (!el) return;
@@ -4368,36 +4275,11 @@
       el.innerHTML = `<div><strong>The extension's storage can't be reached.</strong> Refresh this page. After updating or reloading the extension, open ServiceNow tabs need a refresh.</div>`;
       return;
     }
-    const enabled = !!(pwStatus ? pwStatus.enabled && pwStatus.access : pwDetect.enabled);
-    if (enabled) {
-      el.className = 'sn-pw-detect is-on';
-      el.innerHTML = `
-        <div class="sn-pw-detect-text">
-          <strong>✓ Reminders show on every website.</strong>
-          When a password is due, the reminder bar appears at the top of every page you visit, not just ServiceNow.
-        </div>
-        <button class="sn-link-icon-btn" id="sn-pw-detect-off">Turn off</button>`;
-      return;
-    }
-    if (pwStatus && pwStatus.pageAvailable === false) {
-      el.className = 'sn-pw-detect is-warn';
-      el.innerHTML = `
-        <div class="sn-pw-detect-text">
-          <strong>Reminders on every website need an updated updater.</strong>
-          The reminder bar already shows on ServiceNow pages. Showing it on every website uses two extension files that your copy of Update Extension.bat doesn't download yet.
-          Download the new updater, save it in your SNOW Simplifier folder in place of the old one, run it, then reload the extension and refresh this page.
-        </div>
-        <button class="sn-btn sn-btn-primary" id="sn-pw-get-updater" style="margin-top: 0;">⬇ Download the new updater</button>`;
-      return;
-    }
     el.className = 'sn-pw-detect';
     el.innerHTML = `
       <div class="sn-pw-detect-text">
-        <strong>Reminders show on ServiceNow pages.</strong>
         When a password is due, a bar at the top of WLUK and Atos pages lists it, with <em>I've reset the password</em> and <em>Remind me later</em> (6 hours).
-        Turn this on to show the bar on every website. Edge will ask to let the extension run on all websites.
-      </div>
-      <button class="sn-btn sn-btn-primary" id="sn-pw-detect-on" style="margin-top: 0;">Show on every website</button>`;
+      </div>`;
   }
 
   function renderPasswords() {
@@ -4573,29 +4455,6 @@
     document.getElementById('sn-pw-modal-save').focus();
   }
 
-  // The latest Update Extension.bat from GitHub, saved as a download (falls back to its GitHub page)
-  const UPDATER_RAW_URL = 'https://raw.githubusercontent.com/iMxAndyy/SNOW-Simplifier/main/Update%20Extension.bat';
-  const UPDATER_PAGE_URL = 'https://github.com/iMxAndyy/SNOW-Simplifier/blob/main/Update%20Extension.bat';
-  async function pwDownloadUpdater() {
-    try {
-      const res = await fetch(`${UPDATER_RAW_URL}?t=${Date.now()}`, { cache: 'no-store' });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const text = await res.text();
-      if (!/curl/i.test(text)) throw new Error('unexpected file');
-      const blob = new Blob([text.replace(/\r?\n/g, '\r\n')], { type: 'application/octet-stream' });
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = 'Update Extension.bat';
-      document.body.appendChild(a);
-      a.click();
-      setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
-      showSimpleToast('⬇ Updater downloaded', 'Move "Update Extension.bat" from Downloads into your SNOW Simplifier folder (replace the old one), run it, then reload the extension.', '#3b82f6');
-    } catch (e) {
-      window.open(UPDATER_PAGE_URL, '_blank', 'noopener');
-      showSimpleToast('⬇ Get the updater from GitHub', 'A GitHub tab has opened: use its download button, then put the file in your SNOW Simplifier folder in place of the old one.', '#3b82f6');
-    }
-  }
-
   function initPasswordEvents() {
     const formCard = document.getElementById('sn-pw-form-card');
     const heading = document.getElementById('sn-pw-form-heading');
@@ -4742,30 +4601,6 @@
       if (!b) return;
       e.stopPropagation();
       openPwResetModal(b.getAttribute('data-pw-open'));
-    });
-
-    document.getElementById('sn-pw-detect').addEventListener('click', async (e) => {
-      if (e.target.closest('#sn-pw-detect-on')) {
-        const r = await pwBridge.call('pw-open-access');
-        if (!r.ok || !r.data) { showSimpleToast('🔑 Couldn\'t start', 'The extension can\'t be reached. Refresh this page and try again.', '#ef4444'); return; }
-        if (r.data.error === 'missing-page') {
-          showSimpleToast('🔑 Update needed', 'This needs two extension files your updater doesn\'t download yet. Get the new Update Extension.bat, run it, reload the extension, then try again.', '#ef4444', { label: '⬇ Download the new updater', onClick: pwDownloadUpdater });
-          refreshPwStatus();
-          return;
-        }
-        showSimpleToast('🔑 One more step', 'A new tab has opened: click "Allow and turn on" there, then accept Edge\'s prompt.', '#3b82f6');
-      }
-      if (e.target.closest('#sn-pw-get-updater')) {
-        pwDownloadUpdater();
-        return;
-      }
-      if (e.target.closest('#sn-pw-detect-off')) {
-        if (!confirm('Stop showing reminders on other websites? They\'ll still show on ServiceNow pages, and the extension\'s access to other websites will be removed.')) return;
-        await pwBridge.call('pw-disable');
-        await loadPwData();
-        await refreshPwStatus();
-        showSimpleToast('🔑 ServiceNow pages only', 'Password reminders will only show on WLUK and Atos pages now.', '#64748b');
-      }
     });
 
     document.getElementById('sn-pw-export-btn').addEventListener('click', () => {
@@ -5903,7 +5738,7 @@
         checkTaskReminders();
         setInterval(checkTaskReminders, TASK_REMINDER_CHECK_MS);
         initPersonalDataCrossTabSync();
-        loadPwData().then(() => { if (currentView === 'passwords') refreshPwStatus(); });
+        loadPwData();
         setInterval(() => { renderPwHubTile(); if (currentView === 'passwords') renderPasswords(); }, 10 * 60 * 1000); // warnings start on new days
         setInterval(checkForExtensionUpdate, UPDATE_CHECK_INTERVAL_MS);
       }

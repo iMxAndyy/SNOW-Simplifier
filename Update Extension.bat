@@ -26,8 +26,10 @@ if %errorlevel% neq 0 (
 
 curl -f -s -L -H "Accept: application/vnd.github.v3.raw" "%REPO%/styles.css?ref=main" -o "%~dp0styles.css"
 curl -f -s -L -H "Accept: application/vnd.github.v3.raw" "%REPO%/manifest.json?ref=main" -o "%~dp0manifest.json"
-curl -f -s -L -H "Accept: application/vnd.github.v3.raw" "%REPO%/password-access.html?ref=main" -o "%~dp0password-access.html"
-curl -f -s -L -H "Accept: application/vnd.github.v3.raw" "%REPO%/password-access.js?ref=main" -o "%~dp0password-access.js"
+
+rem --- Files no longer used by the extension (removed in 1.3.0)
+if exist "%~dp0password-access.html" del "%~dp0password-access.html" >nul 2>&1
+if exist "%~dp0password-access.js" del "%~dp0password-access.js" >nul 2>&1
 
 color 0A
 echo [SUCCESS] Extension files have been updated to the latest version!
