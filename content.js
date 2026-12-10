@@ -298,7 +298,7 @@
   if (window.top !== window.self) return;
 
   // Version & GitHub Auto-Check Config
-  const FALLBACK_VERSION = '1.3.0'; // Only used if the manifest version can't be read
+  const FALLBACK_VERSION = '1.3.1'; // Only used if the manifest version can't be read
   const GITHUB_API_MANIFEST_URL = 'https://api.github.com/repos/iMxAndyy/SNOW-Simplifier/contents/manifest.json?ref=main';
   const GITHUB_RAW_MANIFEST_URL = 'https://raw.githubusercontent.com/iMxAndyy/SNOW-Simplifier/main/manifest.json';
 
@@ -387,6 +387,21 @@
     return false;
   }
 
+  // The hub sits below the update banner: match its real height (it can wrap on narrow screens)
+  let updateBannerObserver = null;
+  function fitUpdateBanner() {
+    const banner = document.getElementById('sn-update-banner');
+    const overlay = document.getElementById('sn-helper-overlay');
+    if (!banner || !overlay) return;
+    const apply = () => { const h = banner.offsetHeight; if (h) overlay.style.setProperty('--sn-update-banner-h', `${h}px`); };
+    apply();
+    // Re-measure whenever it changes size: opening the hub, resizing the window, text wrapping
+    if (!updateBannerObserver && typeof ResizeObserver !== 'undefined') {
+      updateBannerObserver = new ResizeObserver(apply);
+      updateBannerObserver.observe(banner);
+    }
+  }
+
   async function checkForExtensionUpdate() {
     const localVer = getLocalVersion();
 
@@ -426,8 +441,12 @@
         const toggleBtn = document.getElementById('sn-helper-toggle');
 
         if (banner && bannerText) {
-          bannerText.innerHTML = `🚀 <strong>Update Available (v${escapeHtml(remoteVer)})!</strong> You are currently on v${escapeHtml(localVer)}. Run <code>Update_Extension.bat</code> in your extension folder, then refresh ServiceNow.`;
+          bannerText.innerHTML = `🚀 <strong>Update available: v${escapeHtml(remoteVer)}</strong> (you have v${escapeHtml(localVer)}).
+            <span class="sn-update-steps"><span>1. Run <code>Update Extension.bat</code> in your extension folder</span>
+            <span>2. Reload the extension: in <code>edge://extensions</code> (or <code>chrome://extensions</code>), click ↻ Reload on ServiceNow Simplifier Dashboard</span>
+            <span>3. Refresh this page (F5)</span></span>`;
           banner.classList.remove('sn-hidden');
+          fitUpdateBanner();
         }
         if (toggleBtn && toggleBtn.innerText === 'Open Support Hub') {
           toggleBtn.innerText = 'Open Support Hub (Update Available!)';
