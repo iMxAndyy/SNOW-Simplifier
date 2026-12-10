@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ServiceNow Simplifier Dashboard",
-  "version": "1.3.1",
+  "version": "1.3.2",
   "description": "Auto-refreshing ticket queue, simplified UI and personal tools for ServiceNow",
   "content_scripts": [
     {

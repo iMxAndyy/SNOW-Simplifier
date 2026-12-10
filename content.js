@@ -298,7 +298,7 @@
   if (window.top !== window.self) return;
 
   // Version & GitHub Auto-Check Config
-  const FALLBACK_VERSION = '1.3.1'; // Only used if the manifest version can't be read
+  const FALLBACK_VERSION = '1.3.2'; // Only used if the manifest version can't be read
   const GITHUB_API_MANIFEST_URL = 'https://api.github.com/repos/iMxAndyy/SNOW-Simplifier/contents/manifest.json?ref=main';
   const GITHUB_RAW_MANIFEST_URL = 'https://raw.githubusercontent.com/iMxAndyy/SNOW-Simplifier/main/manifest.json';
 
@@ -2136,6 +2136,14 @@
     }
   }
 
+  // Authorize (-3), Scheduled (-2) or Implement (-1): ServiceNow's standard codes, or the state's name
+  function isActiveChangeState(c) {
+    const code = String(getRawVal(c.state) ?? '').trim();
+    if (['-3', '-2', '-1'].includes(code)) return true;
+    const name = getVal(c.state).toLowerCase().trim();
+    return /^(authori[sz]e|scheduled|implement)/.test(name);
+  }
+
   function renderUpcomingUserChanges() {
     const hubWrapper = document.getElementById('sn-hub-wrapper');
     const widget = document.getElementById('sn-upcoming-changes-widget');
@@ -2155,8 +2163,8 @@
 
     const now = new Date();
 
-    // Filter changes assigned to the current user
-    // Automatically remove once they reach Review, Closed, Completed, or Cancelled state
+    // Changes assigned to the current user that are going ahead: Authorize, Scheduled or Implement.
+    // New/Assess (may never happen) are left out; Review, Closed and Cancelled clear automatically.
     const userChanges = allChanges.filter((c) => {
       const assignedSysId = getRawVal(c.assigned_to);
       const assignedName = getVal(c.assigned_to).toLowerCase().trim();
@@ -2167,17 +2175,7 @@
 
       if (!isMine) return false;
 
-      const stateText = getVal(c.state).toLowerCase().trim();
-      if (
-        stateText.includes('review') ||
-        stateText.includes('closed') ||
-        stateText.includes('cancel') ||
-        stateText.includes('complete')
-      ) {
-        return false;
-      }
-
-      return true;
+      return isActiveChangeState(c);
     });
 
     // Check window transitions (Start / End) & trigger notifications
